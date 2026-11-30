@@ -6,6 +6,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
+from lxml import etree
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 if str(APP_DIR) not in sys.path:
@@ -147,6 +148,49 @@ class TranslationIdEmbedderTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(TranslationIdEmbeddingError, "validation found markers none"):
             embedder.validate_all()
+
+    def test_rubrics_are_finalized_by_identifier_without_touching_grading_xml(self):
+        name = "course_settings/rubrics.xml"
+        original = """<r:rubrics xmlns:r="urn:canvas"><!-- preserve -->
+          <r:rubric identifier="two"><r:title>Deux</r:title><r:criteria><r:criterion>
+            <r:points>3</r:points><r:ratings><![CDATA[rating & scale]]></r:ratings>
+          </r:criterion></r:criteria></r:rubric>
+          <r:rubric identifier="one"><r:title>Un &amp; autres</r:title></r:rubric>
+        </r:rubrics>"""
+        self._write(name, original)
+        path = self.root / name
+        before = path.read_bytes()
+        rubrics = [
+            {**item(f"GS170-RU-00{index}", "Rubric", f"rubric:{identifier}", [name], "rubric_title"),
+             "rubric_identifier": identifier}
+            for index, identifier in enumerate(("one", "two"), 1)
+        ]
+        registry = TranslationIdRegistry("GS170", "123", rubrics)
+        embedder = TranslationIdEmbedder(self.root, registry, language="FRA")
+        embedder.embed_all(include_rubrics=False)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(embedder.embed_all()["embedded"], 2)
+        after = path.read_bytes()
+        parsed = etree.fromstring(after)
+        self.assertEqual(parsed[0].text, " preserve ")
+        self.assertEqual(
+            parsed.findall(".//{urn:canvas}title")[0].text,
+            "Deux — TranslationID: GS170-RU-002",
+        )
+        self.assertEqual(
+            etree.tostring(parsed.find(".//{urn:canvas}criteria")),
+            etree.tostring(etree.fromstring(before).find(".//{urn:canvas}criteria")),
+        )
+        self.assertIn(b"<![CDATA[rating & scale]]>", after)
+        self.assertEqual(registry.items[0]["instances"]["FRA"]["title"], "Un & autres")
+        self.assertEqual(embedder.embed_all()["already_present"], 2)
+        self.assertEqual(path.read_bytes(), after)
+
+        path.write_bytes(before.replace(b"Un &amp; autres", b"Un TranslationID: GS170-RU-999"))
+        conflict = path.read_bytes()
+        with self.assertRaisesRegex(TranslationIdEmbeddingError, "conflicting"):
+            embedder.embed_all()
+        self.assertEqual(path.read_bytes(), conflict)
 
 
 if __name__ == "__main__":

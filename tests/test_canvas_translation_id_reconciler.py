@@ -2,7 +2,9 @@ import shutil
 import sys
 import unittest
 import uuid
+from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
@@ -455,6 +457,109 @@ class CanvasTranslationIdReconcilerTests(unittest.TestCase):
                 token="token",
                 api_url="https://canvas.test",
             )
+
+
+    def test_english_rubric_api_discovery_approval_verification_and_rollback(self):
+        entry = registry_item("GS170-RU-001", "Rubric", "Project", "rubric:one")
+        self.registry = TranslationIdRegistry("GS170", "123", [entry])
+        live = {
+            "id": 55, "title": "Project", "context_type": "Course", "context_id": 123,
+            "read_only": False, "points_possible": 4,
+            "data": [{"id": "criterion", "points": 4, "ratings": [{"id": "rating", "points": 4}]}],
+            "associations": [{"id": 2, "association_id": 123, "association_type": "Course", "purpose": "bookmark"}],
+        }
+        writes = []
+        corrupt_criteria = False
+
+        def request(method, url, **kwargs):
+            if url.endswith("/courses/123"):
+                return FakeResponse({"id": 123})
+            if url.endswith("/permissions"):
+                self.assertEqual(kwargs["params"]["permissions[]"], ["manage_rubrics"])
+                return FakeResponse({"manage_rubrics": True})
+            if url.endswith("/rubrics"):
+                return FakeResponse([{"id": 55, "title": live["title"]}])
+            if url.endswith("/rubrics/55"):
+                if method == "PUT":
+                    payload = kwargs["data"]
+                    writes.append(payload)
+                    self.assertEqual(set(payload), {
+                        "rubric[title]", "rubric[skip_updating_points_possible]", "skip_updating_points_possible",
+                    })
+                    live["title"] = payload["rubric[title]"]
+                    if corrupt_criteria:
+                        live["data"] = []
+                        live["points_possible"] = 0
+                    return FakeResponse({"rubric": {"id": 55}})
+                self.assertEqual(kwargs["params"], {"include[]": "associations"})
+                return FakeResponse(deepcopy(live))
+            self.assertEqual(method, "GET")
+            return FakeResponse([])
+
+        with patch.dict("os.environ", {"TRANSLATION_ID_RUBRIC_STAGING_COURSE_IDS": ""}):
+            self.assertEqual(self.reconciler(request).plan()["summary"], {"Audit Only": 1})
+        with patch.dict("os.environ", {"TRANSLATION_ID_RUBRIC_STAGING_COURSE_IDS": "999, 123"}):
+            reconciler = self.reconciler(request)
+        plan = reconciler.plan()
+        change = plan["changes"][0]
+        self.assertEqual(change["status"], "Missing")
+        self.assertEqual(change["proposed_value"], "Project — TranslationID: GS170-RU-001")
+        with self.assertRaises(CanvasTranslationIdError):
+            reconciler.apply(plan, "")
+        live["title"] = "Concurrent edit"
+        with self.assertRaisesRegex(CanvasTranslationIdError, "changed after planning"):
+            reconciler.apply(plan, APPROVAL_PHRASE)
+        self.assertEqual(writes, [])
+        live["title"] = "Project"
+        result = reconciler.apply(plan, APPROVAL_PHRASE)
+        self.assertEqual(result["results"][0]["write_result"], "Verified")
+        instance = self.registry.items[0]["instances"]["EN"]
+        self.assertEqual((instance["content_id"], instance["id_status"]), ("55", "verified"))
+        self.assertTrue(instance["url"].endswith("/courses/123/rubrics/55"))
+        self.assertEqual(reconciler.plan()["summary"], {"Correct": 1})
+        reconciler.restore_change(change, APPROVAL_PHRASE)
+        self.assertEqual(live["title"], "Project")
+
+        corrupt_criteria = True
+        with self.assertRaisesRegex(CanvasTranslationIdError, "did not verify"):
+            reconciler.apply(reconciler.plan(), APPROVAL_PHRASE)
+        self.assertTrue(list(self.rollback_root.glob("*/failed-verification.json")))
+
+    def test_target_rubrics_match_duplicate_titles_using_assignment_links(self):
+        records = []
+        for index in (1, 2):
+            assignment_key = f"manifest:assignment-{index}"
+            records.append(registry_item(
+                f"GS170-AS-00{index}", "Assignment", f"Assignment {index}", assignment_key,
+            ))
+            rubric = registry_item(
+                f"GS170-RU-00{index}", "Rubric", "Project", f"rubric:{index}",
+                rubric_assignment_keys=[assignment_key],
+            )
+            rubric["instances"]["PTBR"]["title"] = "Projeto"
+            records.append(rubric)
+        self.registry = TranslationIdRegistry("GS170", "123", records)
+        inventory = {
+            "Assignment": [
+                {"id": 1, "name": "Assignment 1", "rubric_settings": {"id": 91}},
+                {"id": 2, "name": "Assignment 2", "rubric_settings": {"id": 92}},
+            ],
+            "Rubric": [
+                {"id": 92, "title": "Projeto", "context_type": "Account", "context_id": 456},
+                {"id": 91, "title": "Projeto", "context_type": "Course", "context_id": 456, "read_only": True},
+            ],
+        }
+        reconciler = self.reconciler(mode="target-reconcile", language="PTBR")
+        for marked in (False, True):
+            if marked:
+                inventory["Rubric"][1]["title"] += " — TranslationID: GS170-RU-001"
+            plan = reconciler.plan(inventory)
+            rubrics = {change["translation_id"]: change for change in plan["changes"] if change["item_type"] == "Rubric"}
+            self.assertEqual(rubrics["GS170-RU-001"]["live_id"], "91")
+            self.assertEqual(rubrics["GS170-RU-001"]["status"], "Correct" if marked else "Audit Only")
+            self.assertEqual(rubrics["GS170-RU-002"]["live_id"], "92")
+            self.assertEqual(rubrics["GS170-RU-002"]["status"], "Audit Only")
+            self.assertNotIn("payload", rubrics["GS170-RU-002"])
 
 
 if __name__ == "__main__":

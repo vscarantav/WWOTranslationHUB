@@ -12,7 +12,9 @@ from typing import Any, Dict, Mapping
 from xml.etree import ElementTree as ET
 
 from bs4 import BeautifulSoup
+from lxml import etree
 
+from core.rubric_translation_ids import rubric_base_title, rubric_title_with_id
 from core.translation_id_registry import (
     VISIBLE_MARKER_RE,
     TranslationIdRegistry,
@@ -47,8 +49,33 @@ class TranslationIdEmbedder:
             )
         self.target_course_id = str(target_course_id) if target_course_id else None
 
-    def embed_all(self) -> Dict[str, Any]:
+    def embed_all(self, *, include_rubrics=True) -> Dict[str, Any]:
         results = []
+        rubric_items = [
+            item for item in self.registry.items
+            if not item.get("retired") and item.get("placement") == "rubric_title"
+        ] if include_rubrics else []
+        rubric_titles = {}
+        if rubric_items:
+            path, tree, rubric_titles = self._rubric_title_nodes()
+            changes = {}
+            for item in rubric_items:
+                title = self._rubric_title_node(item, rubric_titles)
+                current = title.text or ""
+                try:
+                    proposed = rubric_title_with_id(
+                        current, item["translation_id"], self._markers(current)
+                    )
+                except ValueError as error:
+                    raise TranslationIdEmbeddingError(
+                        f"Unable to embed {item['translation_id']}: {error}"
+                    ) from error
+                changes[item["translation_id"]] = proposed != current
+                if proposed != current:
+                    title.text = proposed
+            if any(changes.values()):
+                updated = etree.tostring(tree, encoding="utf-8", xml_declaration=True)
+                self._write_text_atomic(path, updated.decode("utf-8"))
         for item in self.registry.items:
             if item.get("retired"):
                 item["local_embed_status"] = "Skipped"
@@ -56,6 +83,8 @@ class TranslationIdEmbedder:
                 results.append(self._result(item, "Skipped", item["detail"]))
                 continue
             placement = item.get("placement", "")
+            if placement == "rubric_title" and not include_rubrics:
+                continue
             try:
                 if placement in {
                     "html_body_end",
@@ -68,6 +97,8 @@ class TranslationIdEmbedder:
                     status = self._embed_quiz_description(item)
                 elif placement == "question_bank_title":
                     status = self._embed_question_bank_title(item)
+                elif placement == "rubric_title":
+                    status = "Inserted" if changes[item["translation_id"]] else "Already Present"
                 elif placement == "docx_document_end_and_canvas_display_filename":
                     status = self._embed_docx(item)
                 elif placement in {
@@ -90,8 +121,8 @@ class TranslationIdEmbedder:
             item["local_embed_status"] = status
             item["detail"] = ""
             results.append(self._result(item, status, ""))
-        self._update_localized_titles()
-        self.validate_all()
+        self._update_localized_titles(rubric_titles)
+        self.validate_all(include_rubrics=include_rubrics)
         return {
             "embedded": sum(result["status"] == "Inserted" for result in results),
             "already_present": sum(
@@ -101,8 +132,9 @@ class TranslationIdEmbedder:
             "results": results,
         }
 
-    def validate_all(self) -> None:
+    def validate_all(self, *, include_rubrics=True) -> None:
         """Require exactly one correct marker at every local embedding target."""
+        rubric_titles = None
         for item in self.registry.items:
             if item.get("retired"):
                 continue
@@ -114,11 +146,48 @@ class TranslationIdEmbedder:
                 "registry_only",
             }:
                 continue
-            markers = self._target_markers(item)
+            if placement == "rubric_title":
+                if not include_rubrics:
+                    continue
+                if rubric_titles is None:
+                    _, _, rubric_titles = self._rubric_title_nodes()
+                title = self._rubric_title_node(item, rubric_titles)
+                markers = self._markers(title.text or "")
+            else:
+                markers = self._target_markers(item)
             if markers != [item["translation_id"]]:
                 raise TranslationIdEmbeddingError(
                     f"{item['translation_id']} validation found markers {markers or 'none'}."
                 )
+
+    def _rubric_title_nodes(self):
+        path = self.course_root / "course_settings" / "rubrics.xml"
+        try:
+            tree = etree.parse(
+                str(path), etree.XMLParser(resolve_entities=False, no_network=True, strip_cdata=False)
+            )
+        except (OSError, etree.XMLSyntaxError) as error:
+            raise TranslationIdEmbeddingError(f"Unable to parse {path}: {error}") from error
+        if tree.docinfo.doctype or etree.QName(tree.getroot()).localname != "rubrics":
+            raise TranslationIdEmbeddingError(f"Unexpected rubric XML structure in {path}.")
+        titles = {}
+        for rubric in tree.getroot().findall("{*}rubric"):
+            identifier = rubric.get("identifier", "").strip()
+            nodes = rubric.findall("{*}title")
+            if not identifier or identifier in titles or len(nodes) != 1 or len(nodes[0]):
+                raise TranslationIdEmbeddingError(
+                    f"{path.name} requires one plain-text title per unique rubric identifier."
+                )
+            titles[identifier] = nodes[0]
+        return path, tree, titles
+
+    @staticmethod
+    def _rubric_title_node(item, titles):
+        identifier = item.get("rubric_identifier")
+        title = titles.get(identifier)
+        if title is None:
+            raise TranslationIdEmbeddingError(f"Rubric {identifier} has no matching XML title.")
+        return title
 
     def _embed_html_or_topic(self, item):
         paths = self._existing_paths(item)
@@ -312,13 +381,19 @@ class TranslationIdEmbedder:
             markers.extend(self._markers(self._read_text(path)))
         return markers
 
-    def _update_localized_titles(self):
+    def _update_localized_titles(self, rubric_titles):
         if not self.language:
             return
         for item in self.registry.items:
             if item.get("retired"):
                 continue
-            title = self._localized_title(item)
+            if item.get("placement") == "rubric_title":
+                if not rubric_titles:
+                    continue
+                node = self._rubric_title_node(item, rubric_titles)
+                title = rubric_base_title(node.text or "")
+            else:
+                title = self._localized_title(item)
             instance = item["instances"][self.language]
             if title:
                 instance["title"] = title

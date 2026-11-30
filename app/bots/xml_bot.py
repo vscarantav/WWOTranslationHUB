@@ -8,6 +8,7 @@ import warnings
 import google.generativeai as genai  # type: ignore
 
 from core.language_config import language_config, normalize_language_code
+from core.rubric_translation_ids import RUBRIC_TITLE_MARKER
 
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
@@ -304,10 +305,16 @@ class XMLTranslationBot:
         strings_to_translate = {}
         tag_references = {}
         is_cdata_map = {}
+        rubric_title_suffixes = {}
         
         counter = 0
         for tag in soup.find_all(target_tags):
             inner_str = tag.decode_contents().strip()
+            if tag.name == "title" and tag.parent.name == "rubric":
+                suffix = RUBRIC_TITLE_MARKER.search(inner_str)
+                if suffix:
+                    rubric_title_suffixes[str(counter)] = suffix.group()
+                    inner_str = inner_str[:suffix.start()]
             
             # Prevent Canvas from converting True/False questions to Multiple Choice
             if tag.name == 'mattext' and inner_str in ["True", "False"]:
@@ -372,6 +379,8 @@ class XMLTranslationBot:
                 # Strict whitespace normalization
                 trans_text = trans_text.replace('\u00A0', ' ')
                 trans_text = trans_text.replace('&nbsp;', ' ')
+                if key in rubric_title_suffixes:
+                    trans_text = trans_text.rstrip() + rubric_title_suffixes[key]
                 ref_type, tag_node, attr_name = ref
                 
                 if ref_type == 'attribute':

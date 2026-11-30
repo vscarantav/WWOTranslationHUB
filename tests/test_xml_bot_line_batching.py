@@ -101,5 +101,18 @@ class XmlBotLineBatchingTests(unittest.TestCase):
         self.assertIn("Excel-valid worksheet tab name", constraints)
 
 
+    def test_translates_rubric_title_without_sending_its_existing_id(self):
+        bot = XMLTranslationBot(api_key="test-key")
+        bot._log = Mock()
+        bot.translate_text_items = Mock(return_value={"0": "Projeto"})
+        xml = (
+            "<rubrics><rubric><title>Project — TranslationID: GS170-RU-001</title>"
+            "</rubric></rubrics>"
+        )
+        translated = bot.translate_xml_content(xml)
+        self.assertEqual(bot.translate_text_items.call_args.args[0], {"0": "Project"})
+        self.assertIn("Projeto — TranslationID: GS170-RU-001", translated)
+
+
 if __name__ == "__main__":
     unittest.main()

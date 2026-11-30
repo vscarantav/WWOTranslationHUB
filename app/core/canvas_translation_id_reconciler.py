@@ -15,6 +15,11 @@ from urllib.parse import urlparse
 import requests
 from bs4 import BeautifulSoup
 
+from core.rubric_translation_ids import (
+    rubric_base_title,
+    rubric_score_signature,
+    rubric_title_with_id,
+)
 from core.translation_id_registry import (
     FILENAME_MARKER_RE,
     LANGUAGES,
@@ -29,6 +34,7 @@ SUPPORTED_API_TYPES = {
     "Page",
     "Assignment",
     "Quiz",
+    "Rubric",
     "Discussion",
     "Announcement",
     "Syllabus",
@@ -38,6 +44,10 @@ SUPPORTED_API_TYPES = {
 
 class CanvasTranslationIdError(RuntimeError):
     """Raised when safe Canvas planning or mutation cannot continue."""
+
+    def __init__(self, message, *, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def parse_canvas_course_url(course_url: str) -> Dict[str, str]:
@@ -203,6 +213,11 @@ class CanvasTranslationIdReconciler:
             rollback_root or Path.cwd() / "Translation ID Rollbacks"
         ).resolve()
         self.timeout = timeout
+        self.rubric_staging_courses = {
+            value.strip()
+            for value in os.getenv("TRANSLATION_ID_RUBRIC_STAGING_COURSE_IDS", "").split(",")
+            if value.strip()
+        }
         self._last_inventory = None
         self._last_plan = None
 
@@ -275,6 +290,8 @@ class CanvasTranslationIdReconciler:
             discussion["assignment_id"] = assignment.get("id")
             inventory["Discussion"].append(discussion)
             known_discussion_ids.add(topic_id)
+        if "manage_rubrics" in required_permissions:
+            inventory["Rubric"] = self._discover_rubrics(inventory["Assignment"])
         self._last_inventory = inventory
         return deepcopy(inventory)
 
@@ -282,6 +299,7 @@ class CanvasTranslationIdReconciler:
         """Create a no-write classification for every active registry item."""
         inventory = deepcopy(inventory) if inventory is not None else self.discover()
         plans = []
+        rubric_claims = {}
         for item in self.registry.items:
             if item.get("retired"):
                 plans.append(self._unsupported_plan(item, "Retired", "Registry item is retired."))
@@ -306,7 +324,11 @@ class CanvasTranslationIdReconciler:
                 )
                 continue
             live_items = inventory.get("Course" if item_type == "Syllabus" else item_type, [])
-            matches = self._match_live_items(item, live_items)
+            matches = (
+                self._match_rubrics(item, live_items, inventory)
+                if item_type == "Rubric"
+                else self._match_live_items(item, live_items)
+            )
             if len(matches) != 1:
                 detail = (
                     "No exact live item match was found."
@@ -321,10 +343,18 @@ class CanvasTranslationIdReconciler:
             except CanvasTranslationIdError as error:
                 plan = self._unsupported_plan(item, "Conflict", str(error), live=live)
             plans.append(plan)
+            if item_type == "Rubric" and plan["live_id"]:
+                rubric_claims.setdefault(plan["live_id"], []).append(plan)
 
+        for claims in rubric_claims.values():
+            if len(claims) > 1:
+                for claim in claims:
+                    claim.update(status="Conflict", detail="Multiple Translation IDs matched this Canvas rubric.")
         summary = {}
         for plan in plans:
             summary[plan["status"]] = summary.get(plan["status"], 0) + 1
+            if plan["item_type"] == "Rubric" and plan["status"] not in {"Retired", "Source Absent"}:
+                self._record_live_match(plan)
         result = {
             "mode": self.mode,
             "language": self.language,
@@ -367,6 +397,9 @@ class CanvasTranslationIdReconciler:
             if change.get("status") != "Missing":
                 results.append({**deepcopy(change), "write_result": "Skipped"})
                 continue
+            is_rubric = change["item_type"] == "Rubric"
+            if is_rubric:
+                self._check_rubric_before_write(change, change["original_value"])
             response = self._request_json(
                 "PUT",
                 change["endpoint"],
@@ -377,10 +410,13 @@ class CanvasTranslationIdReconciler:
                 if change["item_type"] == "Syllabus"
                 else {}
             )
+            if is_rubric:
+                verify_kwargs = {"params": {"include[]": "associations"}}
             verified = self._request_json("GET", change["verify_endpoint"], **verify_kwargs)
             verified_value = self._live_value(change["item_type"], verified)
             expected_value = change["proposed_value"]
-            if not self._is_verified_value(
+            rubric_verified = not is_rubric or self._rubric_write_verified(change, response, verified)
+            if not rubric_verified or not self._is_verified_value(
                 change["item_type"],
                 change["translation_id"],
                 verified_value,
@@ -405,7 +441,7 @@ class CanvasTranslationIdReconciler:
                 content_id=str(self._live_id(change["item_type"], verified) or ""),
                 module_item_id=change.get("module_item_id"),
                 title=self._live_title(change["item_type"], verified),
-                url=self._live_url(verified),
+                url=self._live_url(verified, change["item_type"]),
                 presence="present",
                 id_status="verified",
             )
@@ -437,15 +473,21 @@ class CanvasTranslationIdReconciler:
         """Restore one recorded value and verify it; never bulk-restore implicitly."""
         if approval != APPROVAL_PHRASE:
             raise CanvasTranslationIdError("Restoration requires explicit live-write approval.")
-        self._request_json("PUT", change["endpoint"], data=change["rollback_payload"])
+        is_rubric = change["item_type"] == "Rubric"
+        if is_rubric:
+            self._check_rubric_before_write(change, change["proposed_value"])
+        response = self._request_json("PUT", change["endpoint"], data=change["rollback_payload"])
         verify_kwargs = (
             {"params": {"include[]": "syllabus_body"}}
             if change["item_type"] == "Syllabus"
             else {}
         )
+        if is_rubric:
+            verify_kwargs = {"params": {"include[]": "associations"}}
         verified = self._request_json("GET", change["verify_endpoint"], **verify_kwargs)
         actual = self._live_value(change["item_type"], verified)
-        if not self._is_restoration_verified(
+        rubric_verified = not is_rubric or self._rubric_write_verified(change, response, verified)
+        if not rubric_verified or not self._is_restoration_verified(
             change["item_type"],
             change["translation_id"],
             actual,
@@ -467,7 +509,7 @@ class CanvasTranslationIdReconciler:
     ) -> bool:
         if verified_value == expected_value:
             return True
-        if item_type == "File":
+        if item_type in {"File", "Rubric"}:
             return False
         markers = {marker.upper() for marker in VISIBLE_MARKER_RE.findall(verified_value)}
         if markers != {translation_id.upper()}:
@@ -491,7 +533,7 @@ class CanvasTranslationIdReconciler:
     ) -> bool:
         if actual_value == original_value:
             return True
-        if item_type == "File":
+        if item_type in {"File", "Rubric"}:
             return False
         markers = {marker.upper() for marker in VISIBLE_MARKER_RE.findall(actual_value)}
         if translation_id.upper() in markers:
@@ -510,7 +552,28 @@ class CanvasTranslationIdReconciler:
             for entry in self.registry.items
             if entry.get("retired")
         }
-        if item_type == "File":
+        if item_type == "Rubric":
+            ordered_markers = [value.upper() for value in VISIBLE_MARKER_RE.findall(original)]
+            try:
+                proposed = rubric_title_with_id(original, translation_id, ordered_markers)
+            except ValueError as error:
+                raise CanvasTranslationIdError(str(error)) from error
+            reason = self._rubric_write_blocker(live)
+            local_assignments = {str(assignment.get("id")) for assignment in inventory.get("Assignment", [])}
+            if not reason and any(
+                association.get("association_type") == "Assignment"
+                and str(association.get("association_id")) not in local_assignments
+                for association in live["associations"]
+            ):
+                reason = "An attached assignment could not be verified in the selected course."
+            if reason and not ordered_markers:
+                return {
+                    **self._unsupported_plan(item, "Audit Only", reason, live=live),
+                    "original_value": original,
+                    "proposed_value": proposed,
+                }
+            markers = set(ordered_markers)
+        elif item_type == "File":
             markers = {value.upper() for value in FILENAME_MARKER_RE.findall(original)}
             proposed = format_canvas_filename(
                 original, translation_id, retired_ids=retired_ids
@@ -543,7 +606,7 @@ class CanvasTranslationIdReconciler:
         endpoint, verify_endpoint, payload, rollback_payload = self._write_contract(
             item_type, live, proposed, original
         )
-        module_item_id = self._module_item_id(item, inventory)
+        module_item_id = None if item_type == "Rubric" else self._module_item_id(item, inventory)
         plan = {
             "translation_id": translation_id,
             "item_type": item_type,
@@ -552,7 +615,7 @@ class CanvasTranslationIdReconciler:
             "detail": "" if status != "Conflict" else "A different Translation ID is present.",
             "live_id": str(self._live_id(item_type, live) or ""),
             "live_title": self._live_title(item_type, live),
-            "live_url": self._live_url(live),
+            "live_url": self._live_url(live, item_type),
             "module_item_id": module_item_id,
             "folder_id": live.get("folder_id"),
             "original_value": original,
@@ -562,21 +625,170 @@ class CanvasTranslationIdReconciler:
             "payload": payload,
             "rollback_payload": rollback_payload,
         }
-        instance = next(
-            entry for entry in self.registry.items if entry["translation_id"] == translation_id
-        )["instances"][self.language]
-        instance.update(
-            {
-                "course_id": self.course["course_id"],
-                "content_id": plan["live_id"],
-                "module_item_id": module_item_id,
-                "title": plan["live_title"],
-                "url": plan["live_url"],
-                "presence": "present",
-                "id_status": status.casefold(),
-            }
-        )
+        if item_type == "Rubric":
+            plan["rubric_snapshot"] = self._rubric_snapshot(live)
+        else:
+            self._record_live_match(plan)
         return plan
+
+    def _record_live_match(self, plan):
+        updates = {
+            "course_id": self.course["course_id"],
+            "content_id": plan["live_id"] or None,
+            "module_item_id": plan.get("module_item_id"),
+            "url": plan["live_url"] or None,
+            "presence": "present" if plan["live_id"] else "not_checked",
+            "id_status": plan["status"].casefold(),
+        }
+        if plan["live_title"]:
+            updates["title"] = plan["live_title"]
+        self.registry.update_instance(plan["translation_id"], self.language, **updates)
+
+    def _discover_rubrics(self, assignments):
+        course_id = self.course["course_id"]
+        endpoint = f"/api/v1/courses/{course_id}/rubrics"
+        rubrics = self._get_all(endpoint)
+        by_id = {str(rubric["id"]): rubric for rubric in rubrics}
+        for rubric_id, rubric in by_id.items():
+            if not rubric_id.isdecimal():
+                raise CanvasTranslationIdError("Canvas returned an invalid rubric ID.")
+            try:
+                details = self._request_json(
+                    "GET", f"{endpoint}/{rubric_id}", params={"include[]": "associations"}
+                )
+            except CanvasTranslationIdError as error:
+                if error.status_code != 404:
+                    raise
+                continue  # The list can include course rubrics that lack a bookmark.
+            if str(details.get("id")) != rubric_id:
+                raise CanvasTranslationIdError("Canvas returned a different rubric ID than requested.")
+            rubric.update(details)
+
+        # The course rubric list excludes externally owned rubrics. The assignment
+        # records still give us their identity for audit-only reporting.
+        for assignment in assignments:
+            settings = assignment.get("rubric_settings") or {}
+            rubric_id = settings.get("id")
+            if rubric_id and str(rubric_id) not in by_id:
+                by_id[str(rubric_id)] = {
+                    "id": rubric_id,
+                    "title": settings.get("title"),
+                    "data": assignment.get("rubric"),
+                }
+        return list(by_id.values())
+
+    def _match_rubrics(self, item, live_items, inventory):
+        marked = [
+            rubric for rubric in live_items
+            if item["translation_id"] in {
+                marker.upper() for marker in VISIBLE_MARKER_RE.findall(self._live_title("Rubric", rubric))
+            }
+        ]
+        if marked:
+            return marked
+
+        def title_key(title):
+            return self._normalize_title(rubric_base_title(str(title or "")))
+
+        titles = {
+            title_key(item.get("source_title")),
+            title_key(item["instances"][self.language].get("title")),
+        } - {""}
+        matches = [rubric for rubric in live_items if title_key(rubric.get("title")) in titles]
+
+        assignments = inventory.get("Assignment", [])
+        assignment_keys = set(item.get("rubric_assignment_keys", ()))
+        associated_ids = set()
+        linked_assignment_ids = set()
+        for entry in self.registry.items:
+            if entry.get("retired") or entry["stable_key"] not in assignment_keys:
+                continue
+            assignment_matches = self._match_live_items({**entry, "item_type": "Assignment"}, assignments)
+            if len(assignment_matches) == 1:
+                assignment = assignment_matches[0]
+                linked_assignment_ids.add(str(assignment.get("id")))
+                settings = assignment.get("rubric_settings") or {}
+                if settings.get("id") is not None:
+                    associated_ids.add(str(settings["id"]))
+        for rubric in live_items:
+            if any(
+                association.get("association_type") == "Assignment"
+                and str(association.get("association_id")) in linked_assignment_ids
+                for association in rubric.get("associations") or []
+            ):
+                associated_ids.add(str(rubric["id"]))
+        if associated_ids:
+            associated = [rubric for rubric in live_items if str(rubric["id"]) in associated_ids]
+            matches = [rubric for rubric in matches if rubric in associated] if matches else associated
+
+        signature = item.get("rubric_score_signature")
+        if len(matches) > 1 and signature:
+            scored = [rubric for rubric in matches if rubric_score_signature(rubric.get("data")) == signature]
+            if scored:
+                return scored
+        return matches
+
+    def _rubric_write_blocker(self, rubric):
+        if rubric.get("context_type") != "Course" or str(rubric.get("context_id")) != self.course["course_id"]:
+            return "Rubric ownership is outside or unverified for the selected course."
+        if rubric.get("read_only") is not False:
+            return "Canvas flags this rubric as read-only or does not confirm editability."
+        associations = rubric.get("associations")
+        if not isinstance(associations, list) or not isinstance(rubric.get("data"), list):
+            return "Canvas did not provide criteria and association details for safe verification."
+        if rubric.get("points_possible") is None:
+            return "Canvas did not provide the rubric's total points."
+        if sum(association.get("purpose") == "grading" for association in associations) > 1:
+            return "Canvas can clone a rubric shared by multiple grading associations."
+        if any(
+            association.get("association_type") == "Account"
+            or (
+                association.get("association_type") == "Course"
+                and str(association.get("association_id")) != self.course["course_id"]
+            )
+            for association in associations
+        ):
+            return "This rubric has an association outside the selected course."
+        # Canvas's public docs promise title-only updates, but the open-source
+        # implementation can rebuild grading data when criteria are omitted.
+        if self.course["course_id"] not in self.rubric_staging_courses:
+            return "Rubric title writes require a configured disposable Canvas staging course."
+        return ""
+
+    @staticmethod
+    def _rubric_snapshot(rubric):
+        fields = (
+            "id", "context_id", "context_type", "points_possible", "data", "read_only",
+            "reusable", "public", "free_form_criterion_comments", "hide_score_total",
+            "rating_order", "button_display",
+        )
+        snapshot = {key: rubric.get(key) for key in fields}
+        snapshot["associations"] = sorted(
+            rubric.get("associations") or [], key=lambda association: str(association.get("id"))
+        )
+        return snapshot
+
+    def _check_rubric_before_write(self, change, expected_title):
+        current = self._request_json(
+            "GET", change["verify_endpoint"], params={"include[]": "associations"}
+        )
+        if (
+            self._rubric_write_blocker(current)
+            or current.get("title") != expected_title
+            or self._rubric_snapshot(current) != change.get("rubric_snapshot")
+        ):
+            raise CanvasTranslationIdError(
+                f"Canvas rubric {change['live_id']} changed after planning or cannot be edited safely."
+            )
+
+    def _rubric_write_verified(self, change, response, rubric):
+        return (
+            isinstance(response, Mapping)
+            and not response.get("error")
+            and str((response.get("rubric") or {}).get("id")) == change["live_id"]
+            and isinstance(rubric.get("associations"), list)
+            and self._rubric_snapshot(rubric) == change["rubric_snapshot"]
+        )
 
     def _match_live_items(self, item, live_items):
         if item["item_type"] == "Syllabus":
@@ -630,6 +842,17 @@ class CanvasTranslationIdReconciler:
         if item_type == "Quiz":
             endpoint = f"/api/v1/courses/{course_id}/quizzes/{live['id']}"
             return endpoint, endpoint, {"quiz[description]": proposed}, {"quiz[description]": original}
+        if item_type == "Rubric":
+            endpoint = f"/api/v1/courses/{course_id}/rubrics/{live['id']}"
+            preserve_points = {
+                "rubric[skip_updating_points_possible]": "true",
+                "skip_updating_points_possible": "true",
+            }
+            return (
+                endpoint, endpoint,
+                {"rubric[title]": proposed, **preserve_points},
+                {"rubric[title]": original, **preserve_points},
+            )
         if item_type in {"Discussion", "Announcement"}:
             endpoint = f"/api/v1/courses/{course_id}/discussion_topics/{live['id']}"
             return endpoint, endpoint, {"message": proposed}, {"message": original}
@@ -651,7 +874,7 @@ class CanvasTranslationIdReconciler:
             "detail": detail,
             "live_id": str(self._live_id(item["item_type"], live) or ""),
             "live_title": self._live_title(item["item_type"], live),
-            "live_url": self._live_url(live),
+            "live_url": self._live_url(live, item["item_type"]),
             "original_value": "",
             "proposed_value": "",
         }
@@ -681,6 +904,7 @@ class CanvasTranslationIdReconciler:
             "Page": "manage_wiki_update",
             "Assignment": "manage_assignments_edit",
             "Quiz": "manage_assignments_edit",
+            "Rubric": "manage_rubrics",
             "Discussion": "moderate_forum",
             "Announcement": "moderate_forum",
             "Syllabus": "manage_course_content_edit",
@@ -690,6 +914,7 @@ class CanvasTranslationIdReconciler:
             permission_by_type[item["item_type"]]
             for item in self.registry.items
             if not item.get("retired") and item.get("item_type") in permission_by_type
+            and not (self.mode == "source-register" and item.get("source_present") is False)
         }
 
     def _get_all(self, endpoint, params=None):
@@ -729,7 +954,7 @@ class CanvasTranslationIdReconciler:
         status_code = getattr(response, "status_code", 0)
         if not 200 <= status_code < 300:
             raise CanvasTranslationIdError(
-                f"Canvas {method} request failed with HTTP {status_code}."
+                f"Canvas {method} request failed with HTTP {status_code}.", status_code=status_code
             )
         return response
 
@@ -777,6 +1002,8 @@ class CanvasTranslationIdReconciler:
             return str(live.get("description") or "")
         if item_type == "Quiz":
             return str(live.get("description") or "")
+        if item_type == "Rubric":
+            return str(live.get("title") or "")
         if item_type in {"Discussion", "Announcement"}:
             return str(live.get("message") or "")
         if item_type == "Syllabus":
@@ -791,8 +1018,9 @@ class CanvasTranslationIdReconciler:
             return live.get("page_id") or live.get("url")
         return live.get("id")
 
-    @staticmethod
-    def _live_url(live):
+    def _live_url(self, live, item_type=None):
+        if item_type == "Rubric" and live.get("id") is not None:
+            return str(live.get("html_url") or f"{self.course['course_url']}/rubrics/{live['id']}")
         return str(live.get("html_url") or live.get("url") or "")
 
     def _create_rollback_directory(self):

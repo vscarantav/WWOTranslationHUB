@@ -775,6 +775,8 @@ class DashboardGenerator:
                     return 'Unmatched'
                 if any('conflict' in status for status in statuses):
                     return 'ID Conflict'
+                if 'audit only' in statuses:
+                    return 'Audit Only'
                 if 'missing' in presences:
                     return 'Missing Language'
                 produced = [

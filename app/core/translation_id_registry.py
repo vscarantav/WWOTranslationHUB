@@ -19,6 +19,8 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from bs4 import BeautifulSoup
 
+from core.rubric_translation_ids import rubric_base_title, rubric_score_signature
+
 
 SCHEMA_VERSION = 2
 LANGUAGES = ("EN", "PTBR", "SPA", "FRA")
@@ -295,11 +297,23 @@ class TranslationIdRegistryBuilder:
         items: List[Dict[str, Any]] = []
         current_keys = set()
         marker_owners: Dict[str, str] = {}
+        rubric_items_by_id = {
+            item["translation_id"]: item
+            for item in existing_by_key.values()
+            if item["item_type"] == "Rubric" and not item.get("retired")
+        }
+        candidate_keys = {candidate["stable_key"] for candidate in candidates}
+        for candidate in candidates:
+            for marker in candidate.get("_rubric_markers", []):
+                self._validate_marker(marker, "Rubric", candidate["stable_key"])
+                reserved_by_code["RU"].add(int(marker.rsplit("-", 1)[1]))
         for candidate in candidates:
             stable_key = candidate["stable_key"]
             current_keys.add(stable_key)
             existing = existing_by_key.get(stable_key)
-            markers = self._markers_for_paths(candidate["package_paths"])
+            markers = candidate.pop("_rubric_markers", None)
+            if markers is None:
+                markers = self._markers_for_paths(candidate["package_paths"])
             if len(markers) > 1:
                 raise TranslationIdRegistryError(
                     f"Logical item {stable_key} contains conflicting Translation IDs: "
@@ -315,6 +329,11 @@ class TranslationIdRegistryBuilder:
                         f"Translation ID {marker} appears on both {previous_owner} and {stable_key}."
                     )
                 marker_owners[marker] = stable_key
+                if not existing and candidate["item_type"] == "Rubric":
+                    previous = rubric_items_by_id.get(marker)
+                    if previous and previous["stable_key"] not in candidate_keys:
+                        existing = previous
+                        current_keys.add(previous["stable_key"])
 
             if existing:
                 translation_id = existing["translation_id"]
@@ -668,7 +687,6 @@ class TranslationIdRegistryBuilder:
         specs = (
             ("course_settings/assignment_groups.xml", "assignmentGroup", "Assignment Group", "assignment-group"),
             ("course_settings/grading_standards.xml", "gradingStandard", "Grading Standard", "grading-standard"),
-            ("course_settings/rubrics.xml", "rubric", "Rubric", "rubric"),
         )
         for relpath, tag_name, item_type, prefix in specs:
             path = self.course_root / Path(relpath)
@@ -688,6 +706,8 @@ class TranslationIdRegistryBuilder:
                 )
             consumed_paths.add(relpath)
 
+        self._inventory_rubrics(candidates, consumed_paths)
+
         singleton_specs = (
             ("course_settings/context.xml", "Course Metadata", "Canvas Course Metadata", "course-metadata"),
             ("course_settings/course_settings.xml", "Course Settings", "Canvas Course Settings", "course-settings"),
@@ -706,6 +726,65 @@ class TranslationIdRegistryBuilder:
                 "registry_only",
             )
             consumed_paths.add(relpath)
+
+    def _inventory_rubrics(self, candidates, consumed_paths):
+        relpath = "course_settings/rubrics.xml"
+        path = self.course_root / relpath
+        if not path.is_file():
+            return
+
+        assignment_keys = {}
+        for candidate in candidates.values():
+            for member in candidate["package_paths"]:
+                if PurePosixPath(member).name != "assignment_settings.xml":
+                    continue
+                settings_path = self.course_root / member
+                if not settings_path.is_file():
+                    continue
+                settings = self._read_xml(settings_path)
+                reference = settings.find("rubric_identifierref")
+                if reference and reference.get_text(strip=True):
+                    assignment_keys.setdefault(reference.get_text(strip=True), set()).add(
+                        candidate["stable_key"]
+                    )
+
+        rubrics = self._read_xml(path).find("rubrics")
+        if rubrics is None:
+            raise TranslationIdRegistryError(f"{relpath} has no rubrics container.")
+        identifiers = set()
+        for rubric in rubrics.find_all("rubric", recursive=False):
+            identifier = str(rubric.get("identifier", "")).strip()
+            titles = rubric.find_all("title", recursive=False)
+            title = titles[0].get_text(strip=True) if len(titles) == 1 else ""
+            if not identifier or identifier in identifiers or not title:
+                raise TranslationIdRegistryError(
+                    f"{relpath} requires a unique identifier and one nonempty title per rubric."
+                )
+            identifiers.add(identifier)
+            criteria = rubric.find("criteria", recursive=False)
+            scores = [
+                {
+                    "points": self._direct_child_text(criterion, "points"),
+                    "ratings": [
+                        {"points": self._direct_child_text(rating, "points")}
+                        for rating in criterion.find_all("rating")
+                    ],
+                }
+                for criterion in (criteria.find_all("criterion", recursive=False) if criteria else [])
+            ]
+            self._add_candidate(
+                candidates,
+                "Rubric",
+                f"rubric:{identifier}",
+                rubric_base_title(title),
+                [relpath],
+                "rubric_title",
+                rubric_identifier=identifier,
+                rubric_assignment_keys=sorted(assignment_keys.get(identifier, ())),
+                rubric_score_signature=rubric_score_signature(scores),
+                _rubric_markers=[match.upper() for match in VISIBLE_MARKER_RE.findall(title)],
+            )
+        consumed_paths.add(relpath)
 
     @staticmethod
     def _disk_sanitized_path(posix_path: str) -> str:

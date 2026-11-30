@@ -289,6 +289,35 @@ class TranslationIdRegistryTests(unittest.TestCase):
         )
         self.assertEqual(item["translation_id"], "GS170-PG-027")
 
+    def test_rubric_markers_are_scoped_and_reserved_before_allocating_ids(self):
+        self._write(
+            "course_settings/rubrics.xml",
+            """<rubrics xmlns="http://canvas.instructure.com/xsd/cccv1p0">
+              <rubric identifier="plain"><title>Alpha</title></rubric>
+              <rubric identifier="marked"><title>Project — TranslationID: GS170-RU-001</title></rubric>
+              <rubric identifier="other"><title>Workshop — TranslationID: GS170-RU-008</title></rubric>
+            </rubrics>""",
+        )
+        records = {item["stable_key"]: item for item in self._build().items}
+        self.assertEqual(records["rubric:marked"]["translation_id"], "GS170-RU-001")
+        self.assertEqual(records["rubric:marked"]["source_title"], "Project")
+        self.assertEqual(records["rubric:marked"]["placement"], "rubric_title")
+        self.assertEqual(records["rubric:other"]["translation_id"], "GS170-RU-008")
+        self.assertEqual(records["rubric:plain"]["translation_id"], "GS170-RU-009")
+
+    def test_existing_rubric_ids_survive_a_marked_reexport_with_new_identifier(self):
+        first = self._build()
+        original = next(item for item in first.items if item["item_type"] == "Rubric")
+        self._write(
+            "course_settings/rubrics.xml",
+            f'<rubrics><rubric identifier="new-export-key"><title>Project Rubric — TranslationID: '
+            f'{original["translation_id"]}</title></rubric></rubrics>',
+        )
+        rubrics = [item for item in self._build(existing=first).items if item["item_type"] == "Rubric"]
+        self.assertEqual(len(rubrics), 1)
+        self.assertEqual(rubrics[0]["translation_id"], original["translation_id"])
+        self.assertEqual(rubrics[0]["rubric_identifier"], "new-export-key")
+
     def test_blocks_conflicting_markers_and_duplicate_ids(self):
         page = self.root / "wiki_content" / "attention-messaging-instructors-and-graders.html"
         page.write_text(

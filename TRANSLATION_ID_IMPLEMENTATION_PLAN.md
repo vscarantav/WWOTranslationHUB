@@ -797,3 +797,9 @@ Automated verification: all 279 repository tests and 15 subtests pass. The regis
 
 Production writes remain disabled by default through the `TRANSLATION_ID_LIVE_WRITES_ENABLED` gate. The acceptance checklist remains open until a disposable English/target Canvas course pair completes the documented write, import, rerun/idempotency, rollback, and audit checks.
 
+## 22. Rubric Titles and Staging
+
+Rubrics reuse their existing `COURSE-RU-000` registry IDs. After translation, the Hub adds the suffix to each direct rubric title in `course_settings/rubrics.xml`, for example `Project Rubric — TranslationID: GS170-RU-001`. Assignment references retain their exported identifiers. The English-master and post-import target reconciliation steps use the Canvas Rubrics API to verify the same ID and record course-specific evidence.
+
+The [Canvas Rubrics API documentation](https://canvas.instructure.com/doc/api/rubrics.html#method.rubrics.update) describes a title-only update. The [published Canvas rubric model](https://github.com/instructure/canvas-lms/blob/master/app/models/rubric.rb) can rebuild scoring data when criteria are omitted. For staging, set `TRANSLATION_ID_RUBRIC_STAGING_COURSE_IDS` to a comma-separated list of disposable Canvas course IDs and use the existing live-write approval flow. The Hub compares the rubric ID, criteria, total points, and associations before and after any approved write and stops on drift. Use disposable rubrics with criteria and assignment links to validate the behavior on the intended Canvas tenant before approving any broader rollout.
+

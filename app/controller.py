@@ -260,8 +260,8 @@ class TranslationController:
         )
         return registry
 
-    def embed_translation_ids(self):
-        """Embed IDs only after every model and deterministic post-processor."""
+    def embed_translation_ids(self, *, include_rubrics=True):
+        """Embed package IDs, with rubric titles finalized after translation."""
         if not getattr(self, "enable_translation_ids", False):
             return None
         if self.translation_id_registry is None:
@@ -271,7 +271,7 @@ class TranslationController:
             self.translation_id_registry,
             language=self.target_language,
             target_course_id=self.target_course_id,
-        ).embed_all()
+        ).embed_all(include_rubrics=include_rubrics)
         self.translation_id_registry.save(self.translation_id_registry_path)
         self._log(
             "[Translation IDs] Local embedding verified: "
@@ -665,7 +665,7 @@ class TranslationController:
 
         self.build_translation_id_registry()
         self.register_source_canvas_ids()
-        self.embed_translation_ids()
+        self.embed_translation_ids(include_rubrics=False)
 
         self.filepaths = self.workspace.collect_files(self._log)
         self.link_processor.filepaths = self.filepaths

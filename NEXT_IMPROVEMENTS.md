@@ -20,6 +20,7 @@ This is the single source of truth for planned improvements that are not yet com
 - [ ] Rework IMSCC translation-review reporting and dry-run inventories to group metadata and duplicate package members with their substantive logical-page counterparts, show an explicit exclusion reason instead of a misleading Yes/No flag, and omit W07 template-protected files from PT-BR translation candidates.
 - [ ] Implement the stable Translation ID lifecycle documented in `TRANSLATION_ID_IMPLEMENTATION_PLAN.md`: complete logical-item inventory, one language-neutral EN/PTBR/SPA/FRA registry, pre-link English-master REST registration, Canvas display-filename IDs, post-Gemini package embedding, post-import target reconciliation, one-row-per-ID auditing, and credential-safe source/target Playwright Question Bank verification and renaming for new translations.
   - Implementation is complete and all 272 repository tests pass as of 2026-11-23. Keep this open until the disposable Canvas staging-course verification succeeds and production write mode is approved.
+  - Rubric package embedding and Canvas API reconciliation were implemented and verified locally on 2026-11-30. Include a linked, scored rubric in disposable-course testing. Confirm the title-only API write preserves criteria, ratings, points, and associations before enabling rubric title writes for production English masters.
 
 ## Needs user details before implementation
 
