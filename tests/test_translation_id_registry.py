@@ -279,15 +279,13 @@ class TranslationIdRegistryTests(unittest.TestCase):
 
     def test_reuses_correct_existing_marker(self):
         page = self.root / "wiki_content" / "attention-messaging-instructors-and-graders.html"
-        page.write_text(
-            "<html><body>Attention<p>TranslationID: GS170-PG-027</p></body></html>",
-            encoding="utf-8",
-        )
-        registry = self._build()
-        item = next(
-            item for item in registry.items if item["stable_key"] == "manifest:page-attention"
-        )
-        self.assertEqual(item["translation_id"], "GS170-PG-027")
+        for body in ('Attention<p>TranslationID: GS170-PG-027</p>',
+                     '<div class="byui gs170" id="TranslationID: GS170-PG-027">Attention</div>'):
+            with self.subTest(body=body):
+                page.write_text(f"<html><body>{body}</body></html>", encoding="utf-8")
+                registry = self._build()
+                item = next(item for item in registry.items if item["stable_key"] == "manifest:page-attention")
+                self.assertEqual(item["translation_id"], "GS170-PG-027")
 
     def test_rubric_markers_are_scoped_and_reserved_before_allocating_ids(self):
         self._write(

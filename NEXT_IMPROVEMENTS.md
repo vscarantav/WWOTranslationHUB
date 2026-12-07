@@ -21,6 +21,7 @@ This is the single source of truth for planned improvements that are not yet com
 - [ ] Implement the stable Translation ID lifecycle documented in `TRANSLATION_ID_IMPLEMENTATION_PLAN.md`: complete logical-item inventory, one language-neutral EN/PTBR/SPA/FRA registry, pre-link English-master REST registration, Canvas display-filename IDs, post-Gemini package embedding, post-import target reconciliation, one-row-per-ID auditing, and credential-safe source/target Playwright Question Bank verification and renaming for new translations.
   - Implementation is complete and all 272 repository tests pass as of 2026-11-23. Keep this open until the disposable Canvas staging-course verification succeeds and production write mode is approved.
   - Rubric package embedding and Canvas API reconciliation were implemented and verified locally on 2026-11-30. Include a linked, scored rubric in disposable-course testing. Confirm the title-only API write preserves criteria, ratings, points, and associations before enabling rubric title writes for production English masters.
+  - On 2026-12-07, pages, quiz instructions, and syllabi switched to an outer div ID in the package and Canvas REST writers. Verified all 16 applicable items in a temporary GS170 export and simulated Canvas migration and read-back. Live verification of this placement is pending.
 
 ## Needs user details before implementation
 

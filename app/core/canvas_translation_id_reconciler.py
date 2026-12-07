@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 import requests
 from bs4 import BeautifulSoup
 
+from core.html_translation_ids import DIV_ID_TYPES, has_html_marker, with_content_div
 from core.rubric_translation_ids import (
     rubric_base_title,
     rubric_score_signature,
@@ -40,6 +41,10 @@ SUPPORTED_API_TYPES = {
     "Syllabus",
     "File",
 }
+
+CANVAS_MOBILE_SCRIPT = re.compile(
+    r"https://instructure-uploads\.s3\.amazonaws\.com/account_\d+/attachments/\d+/mobile\.js"
+)
 
 
 class CanvasTranslationIdError(RuntimeError):
@@ -507,6 +512,13 @@ class CanvasTranslationIdReconciler:
         expected_value: str,
         original_value: str = "",
     ) -> bool:
+        if item_type in DIV_ID_TYPES:
+            try:
+                if with_content_div(verified_value, translation_id) != verified_value:
+                    return False
+            except ValueError:
+                return False
+            return cls._canvas_html_matches(item_type, verified_value, expected_value)
         if verified_value == expected_value:
             return True
         if item_type in {"File", "Rubric"}:
@@ -531,6 +543,8 @@ class CanvasTranslationIdReconciler:
         actual_value: str,
         original_value: str,
     ) -> bool:
+        if item_type in DIV_ID_TYPES:
+            return cls._canvas_html_matches(item_type, actual_value, original_value)
         if actual_value == original_value:
             return True
         if item_type in {"File", "Rubric"}:
@@ -542,6 +556,29 @@ class CanvasTranslationIdReconciler:
         stripped_actual = re.sub(marker_pattern, "", actual_value, flags=re.IGNORECASE).strip()
         stripped_original = re.sub(marker_pattern, "", original_value, flags=re.IGNORECASE).strip()
         return stripped_actual == stripped_original
+
+    @staticmethod
+    def _canvas_html_matches(item_type, actual, expected):
+        if actual == expected:
+            return True
+        actual_dom = BeautifulSoup(actual, "html.parser")
+        expected_dom = BeautifulSoup(expected, "html.parser")
+        canonical_expected = str(expected_dom).strip()
+        if str(actual_dom).strip() == canonical_expected:
+            return True
+        if item_type != "Syllabus":
+            return False
+        # Canvas can append its hosted account mobile script to a syllabus
+        # readback. Compare without that one extra, terminal node only.
+        tail = next((node for node in reversed(actual_dom.contents) if str(node).strip()), None)
+        if (
+            getattr(tail, "name", None) == "script"
+            and set(tail.attrs) == {"src"} and not tail.contents
+            and CANVAS_MOBILE_SCRIPT.fullmatch(tail.get("src", ""))
+        ):
+            tail.decompose()
+            return str(actual_dom).strip() == canonical_expected
+        return False
 
     def _classify_live_item(self, item, live, inventory):
         item_type = item["item_type"]
@@ -591,6 +628,13 @@ class CanvasTranslationIdReconciler:
                 raise CanvasTranslationIdError(
                     f"File rename would collide in Canvas folder {folder_id}."
                 )
+        elif item_type in DIV_ID_TYPES:
+            try:
+                proposed = with_content_div(original, translation_id, retired_ids)
+            except ValueError as error:
+                raise CanvasTranslationIdError(str(error)) from error
+            # A legacy paragraph still needs a write even when its ID is correct.
+            markers = {translation_id} if proposed == original else set()
         else:
             markers = {value.upper() for value in VISIBLE_MARKER_RE.findall(original)}
             proposed = append_visible_marker(
@@ -791,8 +835,17 @@ class CanvasTranslationIdReconciler:
         )
 
     def _match_live_items(self, item, live_items):
-        if item["item_type"] == "Syllabus":
+        item_type = item["item_type"]
+        if item_type == "Syllabus":
             return list(live_items[:1])
+        if self.mode == "target-reconcile" and item_type in {"Page", "Assignment", "Quiz", "Discussion", "Announcement"}:
+            tagged = [
+                live for live in live_items
+                if has_html_marker(self._live_value(item_type, live), item["translation_id"],
+                                   include_div=item_type in DIV_ID_TYPES)
+            ]
+            if tagged:
+                return tagged
         expected_titles = {
             self._normalize_title(item.get("source_title", "")),
             self._normalize_title(item.get("instances", {}).get("EN", {}).get("title", "")),

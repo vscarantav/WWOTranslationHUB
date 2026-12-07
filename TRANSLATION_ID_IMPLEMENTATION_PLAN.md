@@ -12,7 +12,7 @@ The system applies to new translations only. It does not backfill previously tra
 
 IDs must be generated from a complete Canvas/IMSCC inventory, not only from files sent to Gemini. The implementation must avoid exposing IDs to Gemini, duplicating IDs across package component files, or storing the user's Canvas password.
 
-The complete visible ID format is:
+The complete ID marker format is:
 
 ```text
 TranslationID: {COURSE_CODE}-{TYPE_CODE}-{SEQUENCE}
@@ -34,7 +34,7 @@ PG-001
 
 The following product decisions are approved:
 
-1. The English master receives visible IDs before a new translation begins. Supported Canvas objects are updated through the Canvas REST API.
+1. The English master receives IDs before a new translation begins. Supported Canvas objects are updated through the Canvas REST API.
 2. Classic Question Banks in the English master and translated courses are renamed through a credential-safe Playwright flow because the required bank-name operation is not available through the supported REST workflow.
 3. Module headers receive registry IDs but are audited from `course_settings/module_meta.xml`; their visible Canvas labels are not changed.
 4. External URLs, external tools, module headers, and files receive their own audit rows even when the external destination itself cannot or should not be modified.
@@ -47,7 +47,7 @@ The following product decisions are approved:
 
 The workflow has two registration boundaries:
 
-1. Before link mapping, inventory the IMSCC, generate the registry, and register the approved IDs in the English Canvas master. Do not insert visible IDs into the translation workspace yet.
+1. Before link mapping, inventory the IMSCC, generate the registry, and register the approved IDs in the English Canvas master. Do not insert IDs into the translation workspace yet.
 2. After the translated IMSCC is imported, reconcile the target Canvas course and rename its Question Banks.
 
 Recommended flow:
@@ -65,7 +65,7 @@ flowchart TD
     EN_WRITE --> LINKS[Run link mapping]
     LINKS --> GEMINI[Translate content with Gemini]
     GEMINI --> POST[Run glossary enforcement, title restoration, and other post-processing]
-    POST --> EMBED[Insert visible Translation IDs into translated content]
+    POST --> EMBED[Insert Translation IDs into translated content]
     EMBED --> PACKAGE[Validate and package translated IMSCC]
     PACKAGE --> IMPORT[User imports IMSCC into target Canvas course]
     IMPORT --> API_VERIFY[Target Canvas REST dry-run: verify and repair supported content]
@@ -108,9 +108,9 @@ The registry must:
 
 ### 4.3 Gemini protection
 
-Visible IDs should not be inserted before translation. Otherwise Gemini could translate, remove, reformat, or duplicate them.
+IDs should not be inserted before translation. Otherwise Gemini could translate, remove, reformat, or duplicate them.
 
-The controller should generate the registry before link mapping, translate normally, and insert the visible markers only after all model-driven processing is complete.
+The controller should generate the registry before link mapping, translate normally, and insert the markers only after all model-driven processing is complete.
 
 ### 4.4 Question Bank title restoration
 
@@ -152,7 +152,7 @@ Canvas does not provide one transaction covering all items. Every live change th
 
 The English course is not merely a lookup source. It is the canonical first language instance and must be registered before translation:
 
-- supported visible content through the Canvas REST API;
+- supported course content through the Canvas REST API;
 - file display names through the Files REST API;
 - Classic Question Bank names through Playwright;
 - module-header identity through the package registry and `module_meta.xml` audit evidence.
@@ -167,7 +167,7 @@ A registry scoped to only one target language cannot support later cross-languag
 
 ### 5.1 Format rules
 
-- Visible marker: `TranslationID: GS170-PG-001`
+- Marker value: `TranslationID: GS170-PG-001`
 - Registry ID: `PG-001`
 - Course code: uppercase letters and numbers with no spaces.
 - Item code: exactly two uppercase letters.
@@ -228,7 +228,7 @@ Create a versioned registry model with one record per logical item:
       "source_title": "Teaching Notes",
       "stable_key": "manifest:gcf8aea23051ebe6e2fbe0c7c68acbf62",
       "package_paths": ["wiki_content/teaching-notes.html"],
-      "placement": "html_body_end",
+      "placement": "html_content_div_id",
       "instances": {
         "EN": {
           "course_id": "442828",
@@ -320,18 +320,20 @@ Create `TranslationIdEmbedder` with one strategy per logical type.
 
 | Item type | Local insertion rule |
 |---|---|
-| Page | Final plain paragraph before `</body>` |
+| Page | Outer content div's `id` inside the HTML body |
 | Assignment | Final plain paragraph in assignment HTML |
-| Quiz | Final plain paragraph in quiz description |
+| Quiz | Outer content div's `id` in the HTML instructions inside the quiz description |
 | Discussion | Final plain paragraph in visible topic text |
 | Announcement | Final plain paragraph in visible topic text |
-| Syllabus | Final plain paragraph before `</body>` |
+| Syllabus | Outer content div's `id` inside the HTML body |
 | Question Bank | Append marker to the `bank_title` name |
 | DOCX file | Final document paragraph before section properties |
 | Other downloadable file | Do not change file bytes; assign an ID in the registry and rename the live Canvas display filename through REST |
 | External URL/tool | Do not modify the external destination; retain a registry row and audit the Canvas module item |
 | Module header | Do not change its visible label; retain a registry row and audit through `course_settings/module_meta.xml` |
 | Settings/metadata/duplicates | No separate ID or visible marker when the member belongs to an existing logical item; retain its registry association |
+
+Pages, classic quiz instructions, and syllabi use the same placement in the package and Canvas REST fields. For example, `<div id="TranslationID: GS170TEST-QZ-004" class="byui gs170">` retains the course styling. Reuse the outer div when possible. Wrap the content if it has multiple roots or an existing anchor ID. Migrate a single legacy marker paragraph on the next embedding or reconciliation.
 
 File display-name rule:
 
@@ -384,7 +386,7 @@ Detailed order:
 8. Run glossary enforcement and deterministic special-page rules.
 9. Restore source-exact Question Bank names.
 10. Enforce W07 package references.
-11. Embed visible IDs from the registry.
+11. Embed IDs from the registry.
 12. Validate markers and package structure.
 13. Compress the IMSCC atomically.
 14. Generate/update the multilingual report and wait for target import.
@@ -397,7 +399,7 @@ Generating the registry early provides stable identity throughout the run and le
 
 Late insertion keeps Translation IDs completely outside model prompts and responses. It also prevents special post-processing from overwriting markers.
 
-The English master is registered before Gemini, but its content is never used as a model response. The extracted translation workspace still receives its visible markers only after model-driven processing.
+The English master is registered before Gemini, but its content is never used as a model response. The extracted translation workspace still receives its markers only after model-driven processing.
 
 ## 10. Canvas REST Registration and Reconciliation
 
@@ -749,7 +751,7 @@ File-specific write blockers:
 - Every logical item receives one stable registry ID.
 - Special non-Gemini items, files, module headers, external URLs, and external tools are included.
 - The English master is registered and verified before link mapping begins.
-- Supported English visible content is updated through REST; English Classic Question Banks are updated through Playwright.
+- Supported English content is updated through REST; English Classic Question Banks are updated through Playwright.
 - IDs do not appear in Gemini requests or responses.
 - Visible markers use exactly `TranslationID: COURSE-XX-000`.
 - Question Bank markers appear in bank names.
@@ -770,7 +772,7 @@ File-specific write blockers:
 Approved decisions:
 
 1. **Course code source:** prompt once and prefill from course metadata; the user confirms values such as `GS170`.
-2. **English master:** register visible IDs through Canvas REST before link mapping; use Playwright for Classic Question Banks.
+2. **English master:** register IDs through Canvas REST before link mapping; use Playwright for Classic Question Banks.
 3. **Module headers:** assign registry IDs and audit them through `course_settings/module_meta.xml` without changing their visible labels.
 4. **Audit coverage:** include external URLs, external tools, module headers, and all files as logical audit rows.
 5. **Files:** rename Canvas display filenames through the Files REST API without replacing the file bytes.

@@ -435,16 +435,16 @@ class TranslationIdRegistryBuilder:
 
             if intended_use == "syllabus" or href == "course_settings/syllabus.html":
                 item_type = "Syllabus"
-                placement = "html_body_end"
+                placement = "html_content_div_id"
                 title = title or "Course Syllabus"
             elif "assessment" in resource_type and "associatedcontent" not in resource_type:
                 item_type = "Quiz"
-                placement = "quiz_description"
+                placement = "quiz_description_div_id"
                 paths = self._assessment_paths(identifier, paths)
                 title = title or self._title_from_paths(paths)
             elif href.startswith("wiki_content/"):
                 item_type = "Page"
-                placement = "html_body_end"
+                placement = "html_content_div_id"
                 title = title or self._title_from_paths(paths)
             elif self._paths_contain(paths, "assignment_settings.xml"):
                 title = title or self._title_from_paths(paths)

@@ -14,6 +14,7 @@ from xml.etree import ElementTree as ET
 from bs4 import BeautifulSoup
 from lxml import etree
 
+from core.html_translation_ids import DIV_ID_TYPES, with_content_div
 from core.rubric_translation_ids import rubric_base_title, rubric_title_with_id
 from core.translation_id_registry import (
     VISIBLE_MARKER_RE,
@@ -86,15 +87,14 @@ class TranslationIdEmbedder:
             if placement == "rubric_title" and not include_rubrics:
                 continue
             try:
-                if placement in {
-                    "html_body_end",
+                if item["item_type"] in DIV_ID_TYPES:
+                    status = self._embed_content_div(item)
+                elif placement in {
                     "assignment_html_body_end",
                     "discussion_visible_text_end",
                     "announcement_visible_text_end",
                 }:
                     status = self._embed_html_or_topic(item)
-                elif placement == "quiz_description":
-                    status = self._embed_quiz_description(item)
                 elif placement == "question_bank_title":
                     status = self._embed_question_bank_title(item)
                 elif placement == "rubric_title":
@@ -145,6 +145,12 @@ class TranslationIdEmbedder:
                 "module_item_audit",
                 "registry_only",
             }:
+                continue
+            if item["item_type"] in DIV_ID_TYPES:
+                if self._embed_content_div(item, validate_only=True) != "Already Present":
+                    raise TranslationIdEmbeddingError(
+                        f"{item['translation_id']} is missing from the outer content div."
+                    )
                 continue
             if placement == "rubric_title":
                 if not include_rubrics:
@@ -212,19 +218,41 @@ class TranslationIdEmbedder:
             targets[0], item["translation_id"], ("text", "message", "description")
         )
 
-    def _embed_quiz_description(self, item):
-        targets = [
-            path
-            for path in self._existing_paths(item)
-            if path.name == "assessment_meta.xml"
-        ]
+    def _embed_content_div(self, item, *, validate_only=False):
+        quiz = item["item_type"] == "Quiz"
+        paths = self._existing_paths(item)
+        targets = ([path for path in paths if path.name == "assessment_meta.xml"] if quiz
+                   else [path for path in paths if path.suffix.lower() in {".html", ".htm"}])
         if len(targets) != 1:
-            raise TranslationIdEmbeddingError(
-                f"Expected one assessment_meta.xml target, found {len(targets)}."
-            )
-        return self._append_xml_text_marker(
-            targets[0], item["translation_id"], ("description",)
-        )
+            raise TranslationIdEmbeddingError(f"Expected one {item['item_type']} body, found {len(targets)}.")
+        path = targets[0]
+        if quiz:
+            tree = etree.parse(str(path), etree.XMLParser(resolve_entities=False, no_network=True, strip_cdata=False))
+            root = tree.getroot()
+            descriptions = root.findall("{*}description")
+            if (tree.docinfo.doctype or etree.QName(root).localname != "quiz"
+                    or len(descriptions) > 1 or (descriptions and len(descriptions[0]))):
+                raise TranslationIdEmbeddingError(f"Unexpected quiz description structure in {path.name}.")
+            description = descriptions[0] if descriptions else None
+            original = (description.text or "") if description is not None else ""
+        else:
+            original = self._read_text(path)
+        try:
+            updated = with_content_div(original, item["translation_id"])
+        except ValueError as error:
+            raise TranslationIdEmbeddingError(str(error)) from error
+        if updated == original:
+            return "Already Present"
+        if not validate_only:
+            if quiz:
+                if description is None:
+                    description = etree.Element(etree.QName(etree.QName(root).namespace, "description"))
+                    title = root.find("{*}title")
+                    root.insert(root.index(title) + 1 if title is not None else 0, description)
+                description.text = updated
+                updated = etree.tostring(tree, encoding="utf-8", xml_declaration=True).decode("utf-8")
+            self._write_text_atomic(path, updated)
+        return "Inserted"
 
     def _embed_question_bank_title(self, item):
         targets = [
@@ -366,16 +394,13 @@ class TranslationIdEmbedder:
                         )
                     )
             return markers
-        if placement == "quiz_description":
-            paths = [path for path in self._existing_paths(item) if path.name == "assessment_meta.xml"]
-        else:
-            paths = [
-                path
-                for path in self._existing_paths(item)
-                if path.suffix.lower() in {".html", ".htm", ".xml", ".qti"}
-            ]
-            if any(path.suffix.lower() in {".html", ".htm"} for path in paths):
-                paths = [path for path in paths if path.suffix.lower() in {".html", ".htm"}]
+        paths = [
+            path
+            for path in self._existing_paths(item)
+            if path.suffix.lower() in {".html", ".htm", ".xml", ".qti"}
+        ]
+        if any(path.suffix.lower() in {".html", ".htm"} for path in paths):
+            paths = [path for path in paths if path.suffix.lower() in {".html", ".htm"}]
         markers = []
         for path in paths:
             markers.extend(self._markers(self._read_text(path)))

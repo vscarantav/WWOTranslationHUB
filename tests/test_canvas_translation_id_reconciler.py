@@ -169,7 +169,7 @@ class CanvasTranslationIdReconcilerTests(unittest.TestCase):
         self.assertEqual(changes["GS170-PG-001"]["status"], "Missing")
         self.assertEqual(
             changes["GS170-PG-001"]["proposed_value"],
-            "<p>Notes</p><p>TranslationID: GS170-PG-001</p>",
+            '<div id="TranslationID: GS170-PG-001"><p>Notes</p></div>',
         )
         self.assertEqual(changes["GS170-FI-001"]["status"], "Missing")
         self.assertEqual(
@@ -181,7 +181,7 @@ class CanvasTranslationIdReconcilerTests(unittest.TestCase):
 
     def test_dry_run_is_idempotent_and_detects_conflicts(self):
         correct = self.inventory(
-            page_body="<p>Notes</p><p>TranslationID: GS170-PG-001</p>",
+            page_body='<div id="TranslationID: GS170-PG-001"><p>Notes</p></div>',
             filename="Study Guide [GS170-FI-001].docx",
         )
         plan = self.reconciler().plan(correct)
@@ -203,6 +203,38 @@ class CanvasTranslationIdReconcilerTests(unittest.TestCase):
                 "W01 Quiz: Syllabus Clock.PNG"
             ),
         )
+
+    def test_quiz_and_syllabus_payloads_migrate_legacy_markers_and_verify_placement(self):
+        inventory = self.inventory()
+        for mode, language in (("source-register", "EN"), ("target-reconcile", "PTBR")):
+            for kind, code, api_field in (("Quiz", "QZ", "quiz[description]"),
+                                          ("Syllabus", "SY", "course[syllabus_body]")):
+                with self.subTest(mode=mode, kind=kind):
+                    tid = f"GS170-{code}-004"
+                    entry = registry_item(tid, kind, "Instructions", "instructions")
+                    self.registry = TranslationIdRegistry("GS170", "123", [entry])
+                    original = '<div class="byui gs170"><ul><li>Read</li></ul></div>'
+                    legacy = original + f"<p>TranslationID: {tid}</p>"
+                    expected = original.replace("<div ", f'<div id="TranslationID: {tid}" ')
+                    inventory["Quiz"] = [{"id": 10, "title": "Instructions" if language == "EN" else "Consignes",
+                                          "description": legacy}]
+                    inventory["Course"][0]["syllabus_body"] = legacy
+                    reconciler = self.reconciler(mode=mode, language=language)
+                    change = reconciler.plan(inventory)["changes"][0]
+                    self.assertEqual(change["status"], "Missing")
+                    self.assertEqual(change["payload"], {api_field: expected})
+                    self.assertEqual(change["rollback_payload"], {api_field: legacy})
+                    verify = reconciler._is_verified_value
+                    self.assertTrue(verify(kind, tid, expected, expected))
+                    for wrong in (original, legacy, expected + f"<p>TranslationID: {tid}</p>",
+                                  expected.replace("<div", "<section").replace("</div>", "</section>")):
+                        self.assertFalse(verify(kind, tid, wrong, wrong))
+
+    def test_multiple_or_conflicting_div_ids_block_page_write(self):
+        for content in ('<div id="TranslationID: GS170-PG-002">Other</div>',
+                        '<div id="TranslationID: GS170-PG-001">Text</div><p>TranslationID: GS170-PG-001</p>'):
+            page = self.reconciler().plan(self.inventory(page_body=content))["changes"][0]
+            self.assertEqual(page["status"], "Conflict")
 
     def test_assignment_discussions_are_added_to_discussion_inventory(self):
         responses = {
@@ -355,16 +387,15 @@ class CanvasTranslationIdReconcilerTests(unittest.TestCase):
             '<body><p>Overview</p><p>TranslationID: GS170-PG-001</p><script src="mobile.js"></script></body>',
         )
 
-    def test_apply_verifies_when_canvas_reorders_trailing_script(self):
+    def test_apply_verifies_with_trailing_script(self):
         live_page = self.inventory()["Page"][0]
         live_page["body"] = '<p>Overview</p><script src="mobile.js"></script>'
         live_file = self.inventory()["File"][0]
 
         def request(method, url, **kwargs):
             if method == "PUT" and "/pages/" in url:
-                # Simulate Canvas sanitizer placing script after the added paragraph
                 live_page["body"] = (
-                    '<p>Overview</p><p>TranslationID: GS170-PG-001</p><script src="mobile.js"></script>'
+                    '<div id="TranslationID: GS170-PG-001"><p>Overview</p></div><script src="mobile.js"></script>'
                 )
                 return FakeResponse(dict(live_page))
             if method == "GET" and "/pages/" in url:

@@ -100,11 +100,12 @@ class TranslationIdEmbedderTests(unittest.TestCase):
         self.assertEqual(result["embedded"], 6)
         self.assertEqual(result["skipped"], 2)
         self.assertIn(
-            "<p>TranslationID: GS170-PG-001</p></body>",
+            '<div id="TranslationID: GS170-PG-001"><p>Page</p></div></body>',
             (self.root / "wiki_content/page.html").read_text(encoding="utf-8"),
         )
         quiz = (self.root / "quiz-1/assessment_meta.xml").read_text(encoding="utf-8")
-        self.assertIn("&lt;p&gt;TranslationID: GS170-QZ-001&lt;/p&gt;", quiz)
+        self.assertEqual(etree.fromstring(quiz.encode()).findtext("description"),
+                         '<div id="TranslationID: GS170-QZ-001"><p>Quiz description</p></div>')
         discussion = (self.root / "discussion-1/topic_meta.xml").read_text(encoding="utf-8")
         self.assertIn("&lt;p&gt;TranslationID: GS170-DI-001&lt;/p&gt;", discussion)
         bank = (self.root / "non_cc_assessments/bank.qti").read_text(encoding="utf-8")
@@ -126,6 +127,42 @@ class TranslationIdEmbedderTests(unittest.TestCase):
         with zipfile.ZipFile(self.root / "web_resources/guide.docx") as archive:
             document = archive.read("word/document.xml").decode("utf-8")
         self.assertEqual(document.count("TranslationID:"), 1)
+
+    def test_migrates_existing_page_quiz_and_syllabus_markers(self):
+        syllabus = item("GS170-SY-001", "Syllabus", "syllabus", ["course_settings/syllabus.html"], "html_body_end")
+        self.registry.items.append(syllabus)
+        page = '<html><head><title>Page</title></head><body data-page="1">\n<div class="byui gs170"><p>&nbsp;Page</p></div>\n'
+        self._write("wiki_content/page.html", page + '<p>TranslationID: GS170-PG-001</p></body></html>')
+        quiz = '<div class="byui gs170"><ul><li>Quiz &amp; instructions</li></ul></div>'
+        self._write("quiz-1/assessment_meta.xml",
+                    '<quiz xmlns="urn:test"><description><![CDATA[' + quiz
+                    + '<p>TranslationID: GS170-QZ-001</p>]]></description><points>3</points></quiz>')
+        syllabus_body = '<div id="overview"><a href="#overview">Overview</a></div>'
+        self._write("course_settings/syllabus.html", '<body>' + syllabus_body + '</body>')
+        embedder = TranslationIdEmbedder(self.root, self.registry)
+        embedder.embed_all()
+        def read(relative):
+            return (self.root / relative).read_text(encoding="utf-8")
+        self.assertEqual(read("wiki_content/page.html"),
+                         page.replace("<div ", '<div id="TranslationID: GS170-PG-001" ') + "</body></html>")
+        meta = etree.fromstring(read("quiz-1/assessment_meta.xml").encode())
+        self.assertEqual(meta.findtext("{*}description"), quiz.replace("<div ", '<div id="TranslationID: GS170-QZ-001" '))
+        self.assertEqual(meta.findtext("{*}points"), "3")
+        self.assertEqual(read("course_settings/syllabus.html"),
+                         '<body><div id="TranslationID: GS170-SY-001">' + syllabus_body + '</div></body>')
+        self.assertEqual(embedder.embed_all()["embedded"], 0)
+        self._write("wiki_content/page.html", page + '<p>TranslationID: GS170-PG-001</p></body></html>')
+        with self.assertRaisesRegex(TranslationIdEmbeddingError, "outer content div"):
+            embedder.validate_all()
+
+    def test_empty_quiz_instructions(self):
+        for description in ("", "<description/>"):
+            with self.subTest(description=description):
+                path = "quiz-1/assessment_meta.xml"
+                self._write(path, '<quiz xmlns="urn:canvas"><title>Quiz</title>' + description + '</quiz>')
+                TranslationIdEmbedder(self.root, self.registry).embed_all()
+                self.assertEqual(etree.parse(str(self.root / path)).findtext("{urn:canvas}description"),
+                                 '<div id="TranslationID: GS170-QZ-001"></div>')
 
     def test_conflicting_marker_blocks_without_overwrite(self):
         path = self.root / "wiki_content/page.html"
