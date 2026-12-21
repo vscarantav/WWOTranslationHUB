@@ -17,7 +17,6 @@ from urllib.parse import unquote, urlparse
 
 # Import the processors
 from controller import TranslationController
-from course_auditor import CourseAuditor
 from core.hub_updater import HubUpdateError, HubUpdater, restart_hub
 from core.language_config import language_config
 
@@ -611,24 +610,6 @@ class CourseTranslationHubUI:
         )
         self.github_btn.pack(side="right", padx=10)
         
-        # Audit Section
-        self.audit_frame = ttk.LabelFrame(self.top_frame, text="Quality Assurance Audit", padding="10")
-        self.audit_frame.pack(fill="x", pady=10)
-
-        self.audit_lang_var = tk.StringVar(value="PTBR")
-        ttk.Radiobutton(
-            self.audit_frame, text="Portuguese (PTBR)", variable=self.audit_lang_var, value="PTBR"
-        ).pack(side="left", padx=10)
-        ttk.Radiobutton(
-            self.audit_frame, text="Spanish (SPA)", variable=self.audit_lang_var, value="SPA"
-        ).pack(side="left", padx=10)
-        ttk.Radiobutton(
-            self.audit_frame, text="French (FRA)", variable=self.audit_lang_var, value="FRA"
-        ).pack(side="left", padx=10)
-
-        self.audit_btn = ttk.Button(self.audit_frame, text="Select Courses & Audit", command=self.run_audit)
-        self.audit_btn.pack(side="right", padx=10)
-
         # Progress Bar
         self.progress = ttk.Progressbar(self.top_frame, orient="horizontal", length=100, mode="determinate")
         self.progress.pack(fill="x", pady=15)
@@ -659,7 +640,6 @@ class CourseTranslationHubUI:
     def disable_buttons(self):
         self.trans_btn.config(state="disabled")
         self.office_btn.config(state="disabled")
-        self.audit_btn.config(state="disabled")
         self.edtech_btn.config(state="disabled")
         self.github_btn.config(state="disabled")
         self.update_btn.config(state="disabled")
@@ -668,7 +648,6 @@ class CourseTranslationHubUI:
     def enable_buttons(self):
         self.trans_btn.config(state="normal")
         self.office_btn.config(state="normal")
-        self.audit_btn.config(state="normal")
         self.edtech_btn.config(state="normal")
         self.github_btn.config(state="normal")
         self.update_btn.config(state="normal")
@@ -1896,53 +1875,6 @@ class CourseTranslationHubUI:
 
         ttk.Button(dialog, text="Done", command=on_done).pack(pady=15)
         dialog.protocol("WM_DELETE_CLOSE", on_done)
-
-    def run_audit(self):
-        audit_dir = os.path.join(self.hub_dir, "Courses to Audit")
-        os.makedirs(audit_dir, exist_ok=True)
-        
-        en_imscc = filedialog.askopenfilename(
-            initialdir=audit_dir,
-            title="Select ORIGINAL English IMSCC File",
-            filetypes=[("IMSCC Files", "*.imscc")]
-        )
-        if not en_imscc:
-            return
-
-        pt_imscc = filedialog.askopenfilename(
-            initialdir=audit_dir,
-            title="Select TRANSLATED IMSCC File",
-            filetypes=[("IMSCC Files", "*.imscc")]
-        )
-        if not pt_imscc:
-            return
-
-        self.disable_buttons()
-        print(f"\n======================================")
-        print(f"Starting QA Audit")
-        print(f"Original: {en_imscc}")
-        print(f"Translated: {pt_imscc}")
-        print(f"======================================\n")
-
-        def thread_target():
-            try:
-                en_workspace_path = self._copy_to_workspace(en_imscc, "Courses to Audit")
-                pt_workspace_path = self._copy_to_workspace(pt_imscc, "Courses to Audit")
-                
-                auditor = CourseAuditor(
-                    en_workspace_path,
-                    pt_workspace_path,
-                    target_language=self.audit_lang_var.get(),
-                )
-                auditor.run_audit()
-                self.progress['value'] = 100
-                print("\n=== Audit Completed Successfully! ===")
-            except Exception as e:
-                print(f"\n=== Error during audit: {e} ===")
-            finally:
-                self.root.after(0, self.enable_buttons)
-
-        threading.Thread(target=thread_target, daemon=True).start()
 
 if __name__ == "__main__":
     root = tk.Tk()
