@@ -8,7 +8,7 @@ from bs4 import BeautifulSoup, Comment, Tag
 from core.translation_id_registry import VISIBLE_MARKER_RE
 
 
-DIV_ID_TYPES = {"Page", "Quiz", "Syllabus"}
+DIV_ID_TYPES = {"Page", "Quiz", "Syllabus", "Assignment", "Discussion", "Announcement"}
 OPEN_TAG = re.compile(r"""<(?:[^'">]|"[^"]*"|'[^']*')*>""")
 
 
@@ -83,7 +83,7 @@ def with_content_div(content, translation_id, retired_ids=()):
     outer = nodes[0] if len(nodes) == 1 and getattr(nodes[0], "name", None) == "div" else None
     if outer is not None:
         current = outer.get("id")
-        if current == marker and ids == [translation_id]:
+        if current in (marker, f"TranslationID:{translation_id}") and ids == [translation_id]:
             return content
         start = _offset(content, outer.sourceline, outer.sourcepos)
         if current is None and not ids:

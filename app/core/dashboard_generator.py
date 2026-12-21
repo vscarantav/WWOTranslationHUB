@@ -771,10 +771,12 @@ class DashboardGenerator:
                     str(instance.get('presence', '')).casefold()
                     for instance in instances.values()
                 ]
-                if item.get('retired') or 'unmatched' in statuses:
+                if item.get('retired') or any(status in {'unmatched', 'duplicate'} for status in statuses):
                     return 'Unmatched'
                 if any('conflict' in status for status in statuses):
                     return 'ID Conflict'
+                if any(status in {'needs review', 'write failed'} for status in statuses):
+                    return 'Canvas Review'
                 if 'audit only' in statuses:
                     return 'Audit Only'
                 if 'missing' in presences:
@@ -814,10 +816,15 @@ class DashboardGenerator:
                         instance.get('presence') or '',
                         instance.get('id_status') or '',
                     ))
+                evidence_details = [
+                    f"{language}: {instance['detail']}"
+                    for language, instance in item.get('instances', {}).items()
+                    if instance.get('detail')
+                ]
                 row_values.extend((
                     overall_status(item),
                     item.get('original_value_backup') or item.get('rollback_artifact') or '',
-                    item.get('detail') or '',
+                    '\n'.join(filter(None, [item.get('detail'), *evidence_details])),
                 ))
                 for column, value in enumerate(row_values):
                     id_sheet.write(row_index, column, value, cell_fmt)

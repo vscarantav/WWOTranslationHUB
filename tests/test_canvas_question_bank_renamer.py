@@ -1,6 +1,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
@@ -109,6 +110,23 @@ class CanvasQuestionBankRenamerTests(unittest.TestCase):
         ])
         self.assertEqual(conflict["changes"][0]["status"], "Conflict")
 
+    def test_unfiled_uses_the_live_row_edit_control(self):
+        page = Mock()
+        links, row = Mock(), Mock()
+        page.locator.side_effect = lambda selector: row if selector.startswith("#") else links
+        links.count.return_value = 1
+        link = links.nth.return_value
+        link.inner_text.return_value = "Unfiled Questions"
+        link.get_attribute.return_value = "/courses/123/question_banks/11"
+        edit = row.locator.return_value.first
+        edit.count.return_value = 1
+        edit.is_enabled.return_value = edit.is_visible.return_value = True
+        for disabled, expected in [(None, "Rename"), ("true", "Non-editable")]:
+            with self.subTest(disabled=disabled):
+                edit.get_attribute.return_value = disabled
+                plan = self.service.plan(self.service._enumerate_page_banks(page))
+                self.assertEqual(plan["changes"][1]["status"], expected)
+
     def test_plan_reports_missing_duplicate_and_extra_banks(self):
         plan = self.service.plan([
             {"id": 10, "name": "QB: GS 170 W01 Questions", "editable": True},
@@ -166,6 +184,7 @@ class CanvasQuestionBankRenamerTests(unittest.TestCase):
                 self.gotos.append((url, wait_until))
                 self.url = url
                 self.live_url = url
+                return Mock(ok=True)
 
             def evaluate(self, script):
                 self.asserted_script = script
@@ -194,6 +213,7 @@ class CanvasQuestionBankRenamerTests(unittest.TestCase):
             [
                 CANVAS_LOGIN_URL,
                 CANVAS_ACCOUNT_BOOTSTRAP_URL,
+                "https://canvas.test/courses/123",
                 "https://canvas.test/courses/123/question_banks",
             ],
         )
@@ -226,6 +246,15 @@ class CanvasQuestionBankRenamerTests(unittest.TestCase):
             )
         self.assertEqual(page.gotos, [CANVAS_LOGIN_URL])
 
+    def test_failed_account_redirect_does_not_open_course(self):
+        self.assertEqual(CANVAS_ACCOUNT_BOOTSTRAP_URL, "https://byui.instructure.com/accounts/270930000000000139")
+        page = Mock()
+        page.evaluate.return_value = "https://example.test/sign-in"
+        page.goto.return_value.ok = True
+        with self.assertRaisesRegex(CanvasQuestionBankError, "authenticated BYU-PW account"):
+            self.service._open_banks_from_account(page)
+        page.goto.assert_called_once_with(CANVAS_ACCOUNT_BOOTSTRAP_URL, wait_until="domcontentloaded")
+
     def test_unverified_login_reprompts_without_closing_browser(self):
         class FakePage:
             def __init__(self):
@@ -237,6 +266,7 @@ class CanvasQuestionBankRenamerTests(unittest.TestCase):
                 self.gotos.append(url)
                 self.url = url
                 self.live_url = url
+                return Mock(ok=True)
 
             def evaluate(self, _script):
                 return self.live_url
@@ -267,6 +297,7 @@ class CanvasQuestionBankRenamerTests(unittest.TestCase):
             [
                 CANVAS_LOGIN_URL,
                 CANVAS_ACCOUNT_BOOTSTRAP_URL,
+                "https://canvas.test/courses/123",
                 "https://canvas.test/courses/123/question_banks",
             ],
         )
@@ -350,6 +381,40 @@ class CanvasQuestionBankRenamerTests(unittest.TestCase):
             "new_name": "QB New Name TranslationID: GS170-QB-001",
         }
         self.service._rename_one(page, change)
+
+    def test_saved_session_runs_without_checkpoints_and_skips_unmatched_banks(self):
+        page = Mock()
+        page.evaluate.return_value = "https://canvas.test/courses/123/question_banks"
+        page.goto.return_value.ok = True
+        context = Mock(pages=[page])
+        manager = unittest.mock.MagicMock()
+        chromium = manager.__enter__.return_value.chromium
+        chromium.launch_persistent_context.return_value = context
+        with patch.object(Path, "is_dir", return_value=True), patch.object(
+            self.service, "_playwright", return_value=manager
+        ), patch.object(self.service, "_enumerate_page_banks", return_value=[
+            {"id": 10, "name": "QB: GS 170 W01 Questions"},
+            {"id": 12, "name": "New bank in Canvas"},
+        ]), patch.object(self.service, "_write_bank_plan") as apply:
+            self.service.reconcile_saved_session(write_enabled=True)
+            supplied_plan = apply.call_args.args[1]
+            self.assertEqual(supplied_plan["summary"], {"Rename": 1, "Missing": 1, "Extra": 1})
+            context.close.assert_called_once()
+            self.assertTrue(chromium.launch_persistent_context.call_args.kwargs["headless"])
+
+    def test_source_login_recovers_when_course_session_expires(self):
+        page, manager = Mock(), unittest.mock.MagicMock()
+        context = Mock(pages=[page])
+        context.request.get.side_effect = [Mock(ok=False), Mock(ok=False)]
+        launch = manager.__enter__.return_value.chromium.launch_persistent_context
+        launch.return_value = context
+        with patch.object(Path, "mkdir"), patch.object(self.service, "_playwright", return_value=manager), patch.object(
+            self.service, "_open_question_banks_after_login"
+        ) as login, patch.object(self.service, "_enumerate_page_banks", return_value=[]):
+            self.service.reconcile_saved_session(write_enabled=True, allow_login=True)
+        self.assertFalse(launch.call_args.kwargs["headless"])
+        login.assert_called_once_with(page, None)
+        context.close.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -103,11 +103,20 @@ class TranslationIdEmbedderTests(unittest.TestCase):
             '<div id="TranslationID: GS170-PG-001"><p>Page</p></div></body>',
             (self.root / "wiki_content/page.html").read_text(encoding="utf-8"),
         )
+        self.assertIn(
+            '<div id="TranslationID: GS170-AS-001">Assignment</div></body>',
+            (self.root / "assignment-1/assignment.html").read_text(encoding="utf-8"),
+        )
         quiz = (self.root / "quiz-1/assessment_meta.xml").read_text(encoding="utf-8")
         self.assertEqual(etree.fromstring(quiz.encode()).findtext("description"),
                          '<div id="TranslationID: GS170-QZ-001"><p>Quiz description</p></div>')
         discussion = (self.root / "discussion-1/topic_meta.xml").read_text(encoding="utf-8")
-        self.assertIn("&lt;p&gt;TranslationID: GS170-DI-001&lt;/p&gt;", discussion)
+        self.assertEqual(
+            etree.fromstring(discussion.encode()).findtext("message"),
+            '<div id="TranslationID: GS170-DI-001"><p>Discuss</p></div>',
+        )
+        self.assertNotIn("<p>TranslationID:", (self.root / "assignment-1/assignment.html").read_text(encoding="utf-8"))
+        self.assertNotIn("&lt;p&gt;TranslationID:", discussion)
         bank = (self.root / "non_cc_assessments/bank.qti").read_text(encoding="utf-8")
         self.assertIn("QB: GS 170 Questions TranslationID: GS170-QB-001", bank)
         with zipfile.ZipFile(self.root / "web_resources/guide.docx") as archive:
@@ -139,15 +148,25 @@ class TranslationIdEmbedderTests(unittest.TestCase):
                     + '<p>TranslationID: GS170-QZ-001</p>]]></description><points>3</points></quiz>')
         syllabus_body = '<div id="overview"><a href="#overview">Overview</a></div>'
         self._write("course_settings/syllabus.html", '<body>' + syllabus_body + '</body>')
+        assignment_body = '<div class="byui gs170"><p>Submit work</p></div>'
+        self._write("assignment-1/assignment.html", '<body>' + assignment_body + '<p>TranslationID: GS170-AS-001</p></body>')
+        self._write(
+            "discussion-1/topic_meta.xml",
+            '<discussion_topic><title>Discussion</title><message>&lt;p&gt;Discuss&lt;/p&gt;&lt;p&gt;TranslationID: GS170-DI-001&lt;/p&gt;</message></discussion_topic>',
+        )
         embedder = TranslationIdEmbedder(self.root, self.registry)
         embedder.embed_all()
         def read(relative):
             return (self.root / relative).read_text(encoding="utf-8")
         self.assertEqual(read("wiki_content/page.html"),
                          page.replace("<div ", '<div id="TranslationID: GS170-PG-001" ') + "</body></html>")
+        self.assertEqual(read("assignment-1/assignment.html"),
+                         '<body>' + assignment_body.replace("<div ", '<div id="TranslationID: GS170-AS-001" ') + '</body>')
         meta = etree.fromstring(read("quiz-1/assessment_meta.xml").encode())
         self.assertEqual(meta.findtext("{*}description"), quiz.replace("<div ", '<div id="TranslationID: GS170-QZ-001" '))
         self.assertEqual(meta.findtext("{*}points"), "3")
+        disc_meta = etree.fromstring(read("discussion-1/topic_meta.xml").encode())
+        self.assertEqual(disc_meta.findtext("{*}message"), '<div id="TranslationID: GS170-DI-001"><p>Discuss</p></div>')
         self.assertEqual(read("course_settings/syllabus.html"),
                          '<body><div id="TranslationID: GS170-SY-001">' + syllabus_body + '</div></body>')
         self.assertEqual(embedder.embed_all()["embedded"], 0)
@@ -183,8 +202,29 @@ class TranslationIdEmbedderTests(unittest.TestCase):
         (self.root / "assignment-1/assignment.html").write_text(
             "<html><body>Assignment</body></html>", encoding="utf-8"
         )
-        with self.assertRaisesRegex(TranslationIdEmbeddingError, "validation found markers none"):
+        with self.assertRaisesRegex(TranslationIdEmbeddingError, "outer content div"):
             embedder.validate_all()
+
+    def test_announcement_xml_topic_uses_outer_content_div(self):
+        self._write(
+            "announcement-1.xml",
+            '<topic xmlns="http://www.imsglobal.org/xsd/imsccv1p1/imsdt_v1p1">'
+            '<title>Register</title>'
+            '<text texttype="text/html">&lt;p&gt;Register now&lt;/p&gt;</text>'
+            '</topic>',
+        )
+        self.registry.items.append(
+            item("GS170-AN-001", "Announcement", "ann", ["announcement-1.xml"], "announcement_visible_text_end")
+        )
+        embedder = TranslationIdEmbedder(self.root, self.registry)
+        embedder.embed_all()
+        xml_text = (self.root / "announcement-1.xml").read_text(encoding="utf-8")
+        self.assertEqual(
+            etree.fromstring(xml_text.encode()).findtext("{*}text"),
+            '<div id="TranslationID: GS170-AN-001"><p>Register now</p></div>',
+        )
+        self.assertNotIn("&lt;p&gt;TranslationID:", xml_text)
+        self.assertEqual(embedder.embed_all()["embedded"], 0)
 
     def test_rubrics_are_finalized_by_identifier_without_touching_grading_xml(self):
         name = "course_settings/rubrics.xml"

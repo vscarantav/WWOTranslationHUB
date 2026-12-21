@@ -41,10 +41,10 @@ SUPPORTED_API_TYPES = {
     "Syllabus",
     "File",
 }
-
 CANVAS_MOBILE_SCRIPT = re.compile(
     r"https://instructure-uploads\.s3\.amazonaws\.com/account_\d+/attachments/\d+/mobile\.js"
 )
+ITEM_WRITE_ERROR_STATUSES = {400, 403, 404, 409, 410, 412, 422}
 
 
 class CanvasTranslationIdError(RuntimeError):
@@ -79,50 +79,6 @@ def trusted_canvas_domain_aliases(first_domain: str, second_domain: str) -> bool
     return len(domains) == 2 and all(
         domain.endswith(".instructure.com") for domain in domains
     )
-
-
-def append_visible_marker(
-    content: str,
-    translation_id: str,
-    retired_ids: Optional[Iterable[str]] = None,
-) -> str:
-    """Append one plain marker paragraph while preserving existing markup."""
-    content = str(content or "")
-    markers = {marker.upper() for marker in VISIBLE_MARKER_RE.findall(content)}
-    if markers == {translation_id.upper()}:
-        return content
-    if retired_ids:
-        retired_set = {str(r).upper() for r in retired_ids}
-        if markers and markers.issubset(retired_set):
-            for ret_id in markers:
-                pattern = rf"\s*<p>TranslationID:\s*{re.escape(ret_id)}</p>\s*"
-                content = re.sub(pattern, "", content, flags=re.IGNORECASE)
-            markers = set()
-    if markers:
-        raise CanvasTranslationIdError(
-            f"Content already contains a different Translation ID: {', '.join(sorted(markers))}."
-        )
-    marker_html = f"<p>TranslationID: {translation_id}</p>"
-    if "</body" in content.casefold():
-        match = re.search(r"</body\s*>", content, re.IGNORECASE)
-        prefix = content[: match.start()]
-        suffix = content[match.start() :]
-        script_match = re.search(
-            r"(\s*(?:<script\b[^>]*>.*?</script>\s*)+)$", prefix, re.IGNORECASE | re.DOTALL
-        )
-        if script_match:
-            return prefix[: script_match.start(1)] + marker_html + script_match.group(1) + suffix
-        return prefix + marker_html + suffix
-    script_match = re.search(
-        r"(\s*(?:<script\b[^>]*>.*?</script>\s*)+)$", content, re.IGNORECASE | re.DOTALL
-    )
-    if script_match:
-        return (
-            content[: script_match.start(1)]
-            + marker_html
-            + script_match.group(1)
-        )
-    return content + marker_html
 
 
 def format_canvas_filename(
@@ -188,6 +144,8 @@ class CanvasTranslationIdReconciler:
             raise CanvasTranslationIdError(
                 "The selected English course does not match the registry source course ID."
             )
+        if mode == "target-reconcile" and self.registry.source_course_id == self.course["course_id"]:
+            raise CanvasTranslationIdError("The target Canvas course must differ from the English master.")
         self.mode = mode
         self.token = (token or os.getenv("CANVAS_API_TOKEN", "")).strip()
         if not self.token:
@@ -304,7 +262,7 @@ class CanvasTranslationIdReconciler:
         """Create a no-write classification for every active registry item."""
         inventory = deepcopy(inventory) if inventory is not None else self.discover()
         plans = []
-        rubric_claims = {}
+        claims_by_object = {}
         for item in self.registry.items:
             if item.get("retired"):
                 plans.append(self._unsupported_plan(item, "Retired", "Registry item is retired."))
@@ -348,17 +306,29 @@ class CanvasTranslationIdReconciler:
             except CanvasTranslationIdError as error:
                 plan = self._unsupported_plan(item, "Conflict", str(error), live=live)
             plans.append(plan)
-            if item_type == "Rubric" and plan["live_id"]:
-                rubric_claims.setdefault(plan["live_id"], []).append(plan)
+            if plan["live_id"]:
+                claims_by_object.setdefault((item_type, plan["live_id"]), []).append(plan)
 
-        for claims in rubric_claims.values():
+        for claims in claims_by_object.values():
             if len(claims) > 1:
                 for claim in claims:
-                    claim.update(status="Conflict", detail="Multiple Translation IDs matched this Canvas rubric.")
+                    claim.update(status="Conflict", detail="Multiple Translation IDs matched this Canvas item.")
+        target_content_missing = (
+            self.mode == "target-reconcile"
+            and any(row["item_type"] != "Syllabus" and row["status"] == "Unmatched" for row in plans)
+            and not any(row["item_type"] != "Syllabus" and row["live_id"] for row in plans)
+        )
+        if target_content_missing:
+            for row in plans:
+                if row["item_type"] == "Syllabus" and row["status"] == "Missing":
+                    row.update(
+                        status="Audit Only",
+                        detail="Canvas found no matching imported course items. Check the target course and import before writing IDs.",
+                    )
         summary = {}
         for plan in plans:
             summary[plan["status"]] = summary.get(plan["status"], 0) + 1
-            if plan["item_type"] == "Rubric" and plan["status"] not in {"Retired", "Source Absent"}:
+            if plan["item_type"] in SUPPORTED_API_TYPES and plan["status"] not in {"Retired", "Source Absent"}:
                 self._record_live_match(plan)
         result = {
             "mode": self.mode,
@@ -367,6 +337,7 @@ class CanvasTranslationIdReconciler:
             "course_id": self.course["course_id"],
             "generated_at": datetime.now().astimezone().isoformat(),
             "summary": summary,
+            "target_content_missing": target_content_missing,
             "changes": plans,
         }
         self._last_inventory = inventory
@@ -379,10 +350,6 @@ class CanvasTranslationIdReconciler:
             raise CanvasTranslationIdError(
                 f"Live writes require the exact approval phrase: {APPROVAL_PHRASE}"
             )
-        if str(plan.get("course_id")) != self.course["course_id"]:
-            raise CanvasTranslationIdError("Dry-run plan course does not match this reconciler.")
-        if plan.get("mode") != self.mode or plan.get("language") != self.language:
-            raise CanvasTranslationIdError("Dry-run plan mode/language does not match this reconciler.")
         blockers = [
             change
             for change in plan.get("changes", [])
@@ -393,7 +360,21 @@ class CanvasTranslationIdReconciler:
             raise CanvasTranslationIdError(
                 "Live writes are blocked until every supported item conflict/unmatched result is resolved."
             )
+        return self._apply_plan(plan)
 
+    def apply_verified_matches(self, plan: Mapping[str, Any]) -> Dict[str, Any]:
+        """Apply unique matches from this reconciler's plan and retain skipped rows."""
+        if plan != self._last_plan:
+            raise CanvasTranslationIdError("Automatic writes require the reconciler's current plan.")
+        return self._apply_plan(plan, recheck=True)
+
+    def _apply_plan(self, plan, *, recheck=False):
+        if str(plan.get("course_id")) != self.course["course_id"]:
+            raise CanvasTranslationIdError("Dry-run plan course does not match this reconciler.")
+        if plan.get("mode") != self.mode or plan.get("language") != self.language:
+            raise CanvasTranslationIdError("Dry-run plan mode/language does not match this reconciler.")
+        if not any(change["status"] == "Missing" for change in plan["changes"]):
+            return {"results": [{**change, "write_result": "Skipped"} for change in plan["changes"]]}
         rollback_dir = self._create_rollback_directory()
         self.registry.save(rollback_dir / "registry-before.json")
         self._write_json(rollback_dir / "dry-run-plan.json", plan)
@@ -403,13 +384,6 @@ class CanvasTranslationIdReconciler:
                 results.append({**deepcopy(change), "write_result": "Skipped"})
                 continue
             is_rubric = change["item_type"] == "Rubric"
-            if is_rubric:
-                self._check_rubric_before_write(change, change["original_value"])
-            response = self._request_json(
-                "PUT",
-                change["endpoint"],
-                data=change["payload"],
-            )
             verify_kwargs = (
                 {"params": {"include[]": "syllabus_body"}}
                 if change["item_type"] == "Syllabus"
@@ -417,25 +391,52 @@ class CanvasTranslationIdReconciler:
             )
             if is_rubric:
                 verify_kwargs = {"params": {"include[]": "associations"}}
-            verified = self._request_json("GET", change["verify_endpoint"], **verify_kwargs)
+            response = verified = None
+            try:
+                if is_rubric:
+                    self._check_rubric_before_write(change, change["original_value"])
+                elif recheck:
+                    current = self._request_json("GET", change["verify_endpoint"], **verify_kwargs)
+                    current_value = self._live_value(change["item_type"], current)
+                    original_value = change["original_value"]
+                    unchanged = current_value == original_value or (
+                        change["item_type"] != "File"
+                        and self._canvas_html_matches(change["item_type"], current_value, original_value)
+                    )
+                    if (
+                        str(self._live_id(change["item_type"], current) or "") != change["live_id"]
+                        or not unchanged
+                    ):
+                        detail = "Canvas item changed after discovery."
+                        self.registry.update_instance(
+                            change["translation_id"], self.language, id_status="conflict", detail=detail
+                        )
+                        results.append({**change, "write_result": "Skipped", "detail": detail})
+                        continue
+                response = self._request_json("PUT", change["endpoint"], data=change["payload"])
+                verified = self._request_json("GET", change["verify_endpoint"], **verify_kwargs)
+            except CanvasTranslationIdError as error:
+                results.append(self._record_write_failure(
+                    rollback_dir, change, str(error), response, verified, automatic=recheck,
+                ))
+                if recheck and not is_rubric and error.status_code in ITEM_WRITE_ERROR_STATUSES:
+                    continue
+                raise
             verified_value = self._live_value(change["item_type"], verified)
             expected_value = change["proposed_value"]
             rubric_verified = not is_rubric or self._rubric_write_verified(change, response, verified)
-            if not rubric_verified or not self._is_verified_value(
-                change["item_type"],
-                change["translation_id"],
-                verified_value,
-                expected_value,
-                change.get("original_value", ""),
+            identity_verified = not recheck or (
+                str(self._live_id(change["item_type"], verified) or "") == change["live_id"]
+            )
+            if not rubric_verified or not identity_verified or not self._is_verified_value(
+                change["item_type"], change["translation_id"], verified_value, expected_value,
             ):
-                self._write_json(
-                    rollback_dir / "failed-verification.json",
-                    {
-                        "change": change,
-                        "put_response": response,
-                        "verified_response": verified,
-                    },
-                )
+                detail = "Canvas did not verify the saved Translation ID."
+                results.append(self._record_write_failure(
+                    rollback_dir, change, detail, response, verified, automatic=recheck,
+                ))
+                if recheck and not is_rubric and identity_verified:
+                    continue
                 raise CanvasTranslationIdError(
                     f"Canvas did not verify {change['translation_id']}; write run stopped."
                 )
@@ -449,6 +450,7 @@ class CanvasTranslationIdReconciler:
                 url=self._live_url(verified, change["item_type"]),
                 presence="present",
                 id_status="verified",
+                detail="",
             )
             results.append({**deepcopy(change), "write_result": "Verified"})
             self._write_json(
@@ -474,6 +476,20 @@ class CanvasTranslationIdReconciler:
         self._write_json(rollback_dir / "final-results.json", output)
         return output
 
+    def _record_write_failure(self, rollback_dir, change, detail, response, verified, *, automatic):
+        translation_id = change["translation_id"]
+        name = f"failed-verification-{translation_id}.json" if automatic else "failed-verification.json"
+        artifact = rollback_dir / name
+        self._write_json(artifact, {
+            "change": change, "error": detail,
+            "put_response": response, "verified_response": verified,
+        })
+        self.registry.update_instance(
+            translation_id, self.language, id_status="write failed",
+            detail=f"{detail} Rollback evidence: {artifact}",
+        )
+        return {**change, "write_result": "Failed", "detail": detail, "rollback_artifact": str(artifact)}
+
     def restore_change(self, change: Mapping[str, Any], approval: str) -> Dict[str, Any]:
         """Restore one recorded value and verify it; never bulk-restore implicitly."""
         if approval != APPROVAL_PHRASE:
@@ -494,7 +510,6 @@ class CanvasTranslationIdReconciler:
         rubric_verified = not is_rubric or self._rubric_write_verified(change, response, verified)
         if not rubric_verified or not self._is_restoration_verified(
             change["item_type"],
-            change["translation_id"],
             actual,
             change["original_value"],
         ):
@@ -510,52 +525,30 @@ class CanvasTranslationIdReconciler:
         translation_id: str,
         verified_value: str,
         expected_value: str,
-        original_value: str = "",
     ) -> bool:
+        if item_type in {"File", "Rubric"}:
+            return verified_value == expected_value
         if item_type in DIV_ID_TYPES:
             try:
                 if with_content_div(verified_value, translation_id) != verified_value:
                     return False
             except ValueError:
                 return False
-            return cls._canvas_html_matches(item_type, verified_value, expected_value)
-        if verified_value == expected_value:
-            return True
-        if item_type in {"File", "Rubric"}:
-            return False
-        markers = {marker.upper() for marker in VISIBLE_MARKER_RE.findall(verified_value)}
-        if markers != {translation_id.upper()}:
-            return False
-        marker_pattern = rf"\s*<p>TranslationID:\s*{re.escape(translation_id)}</p>\s*"
-        stripped_verified = re.sub(marker_pattern, "", verified_value, flags=re.IGNORECASE).strip()
-        stripped_expected = re.sub(marker_pattern, "", expected_value, flags=re.IGNORECASE).strip()
-        stripped_original = re.sub(marker_pattern, "", original_value, flags=re.IGNORECASE).strip()
-        return (
-            stripped_verified == stripped_expected
-            or stripped_verified == stripped_original
+        markers = [marker.upper() for marker in VISIBLE_MARKER_RE.findall(verified_value)]
+        return markers == [translation_id.upper()] and cls._canvas_html_matches(
+            item_type, verified_value, expected_value,
         )
 
     @classmethod
     def _is_restoration_verified(
         cls,
         item_type: str,
-        translation_id: str,
         actual_value: str,
         original_value: str,
     ) -> bool:
-        if item_type in DIV_ID_TYPES:
-            return cls._canvas_html_matches(item_type, actual_value, original_value)
-        if actual_value == original_value:
-            return True
         if item_type in {"File", "Rubric"}:
-            return False
-        markers = {marker.upper() for marker in VISIBLE_MARKER_RE.findall(actual_value)}
-        if translation_id.upper() in markers:
-            return False
-        marker_pattern = rf"\s*<p>TranslationID:\s*{re.escape(translation_id)}</p>\s*"
-        stripped_actual = re.sub(marker_pattern, "", actual_value, flags=re.IGNORECASE).strip()
-        stripped_original = re.sub(marker_pattern, "", original_value, flags=re.IGNORECASE).strip()
-        return stripped_actual == stripped_original
+            return actual_value == original_value
+        return cls._canvas_html_matches(item_type, actual_value, original_value)
 
     @staticmethod
     def _canvas_html_matches(item_type, actual, expected):
@@ -563,6 +556,13 @@ class CanvasTranslationIdReconciler:
             return True
         actual_dom = BeautifulSoup(actual, "html.parser")
         expected_dom = BeautifulSoup(expected, "html.parser")
+        if item_type in DIV_ID_TYPES:
+            # Canvas strips the space in the div ID when saving HTML.
+            for dom in (actual_dom, expected_dom):
+                for div in dom.find_all("div", id=True):
+                    marker = VISIBLE_MARKER_RE.fullmatch(div["id"])
+                    if marker and div["id"] == f"TranslationID:{marker[1]}":
+                        div["id"] = f"TranslationID: {marker[1]}"
         canonical_expected = str(expected_dom).strip()
         if str(actual_dom).strip() == canonical_expected:
             return True
@@ -636,9 +636,8 @@ class CanvasTranslationIdReconciler:
             # A legacy paragraph still needs a write even when its ID is correct.
             markers = {translation_id} if proposed == original else set()
         else:
-            markers = {value.upper() for value in VISIBLE_MARKER_RE.findall(original)}
-            proposed = append_visible_marker(
-                original, translation_id, retired_ids=retired_ids
+            raise CanvasTranslationIdError(
+                f"Unsupported Canvas item type for Translation ID placement: {item_type}."
             )
 
         if markers == {translation_id.upper()}:
@@ -671,8 +670,15 @@ class CanvasTranslationIdReconciler:
         }
         if item_type == "Rubric":
             plan["rubric_snapshot"] = self._rubric_snapshot(live)
-        else:
-            self._record_live_match(plan)
+            linked_ids = {
+                str(a["association_id"]) for a in (live.get("associations") or [])
+                if a.get("association_type") == "Assignment"
+            }
+            plan["assignment_snapshots"] = {
+                str(a["id"]): self._assignment_grading_snapshot(a)
+                for a in inventory.get("Assignment", [])
+                if str(a["id"]) in linked_ids or str((a.get("rubric_settings") or {}).get("id")) == plan["live_id"]
+            }
         return plan
 
     def _record_live_match(self, plan):
@@ -683,6 +689,7 @@ class CanvasTranslationIdReconciler:
             "url": plan["live_url"] or None,
             "presence": "present" if plan["live_id"] else "not_checked",
             "id_status": plan["status"].casefold(),
+            "detail": plan["detail"],
         }
         if plan["live_title"]:
             updates["title"] = plan["live_title"]
@@ -795,7 +802,7 @@ class CanvasTranslationIdReconciler:
             return "This rubric has an association outside the selected course."
         # Canvas's public docs promise title-only updates, but the open-source
         # implementation can rebuild grading data when criteria are omitted.
-        if self.course["course_id"] not in self.rubric_staging_courses:
+        if self.mode == "target-reconcile" and self.course["course_id"] not in self.rubric_staging_courses:
             return "Rubric title writes require a configured disposable Canvas staging course."
         return ""
 
@@ -812,6 +819,24 @@ class CanvasTranslationIdReconciler:
         )
         return snapshot
 
+    @staticmethod
+    def _assignment_grading_snapshot(assignment):
+        settings = dict(assignment.get("rubric_settings") or {})
+        settings.pop("title", None)
+        return {
+            "rubric_settings": settings,
+            **{key: assignment.get(key) for key in (
+                "id", "rubric", "points_possible", "grading_type", "grading_standard_id", "use_rubric_for_grading"
+            )},
+        }
+
+    def _linked_assignments_match(self, change):
+        for assignment_id, expected in change.get("assignment_snapshots", {}).items():
+            live = self._request_json("GET", f"/api/v1/courses/{self.course['course_id']}/assignments/{assignment_id}")
+            if self._assignment_grading_snapshot(live) != expected:
+                return False
+        return True
+
     def _check_rubric_before_write(self, change, expected_title):
         current = self._request_json(
             "GET", change["verify_endpoint"], params={"include[]": "associations"}
@@ -820,6 +845,7 @@ class CanvasTranslationIdReconciler:
             self._rubric_write_blocker(current)
             or current.get("title") != expected_title
             or self._rubric_snapshot(current) != change.get("rubric_snapshot")
+            or not self._linked_assignments_match(change)
         ):
             raise CanvasTranslationIdError(
                 f"Canvas rubric {change['live_id']} changed after planning or cannot be edited safely."
@@ -832,6 +858,7 @@ class CanvasTranslationIdReconciler:
             and str((response.get("rubric") or {}).get("id")) == change["live_id"]
             and isinstance(rubric.get("associations"), list)
             and self._rubric_snapshot(rubric) == change["rubric_snapshot"]
+            and self._linked_assignments_match(change)
         )
 
     def _match_live_items(self, item, live_items):
@@ -859,7 +886,19 @@ class CanvasTranslationIdReconciler:
         ]
         if len(title_matches) == 1:
             return title_matches
-        if item["item_type"] == "File" and len(title_matches) > 1:
+        if item_type == "File" and len(title_matches) > 1:
+            tagged = [
+                live for live in title_matches
+                if item["translation_id"] in FILENAME_MARKER_RE.findall(self._live_title("File", live))
+            ]
+            if tagged and all(FILENAME_MARKER_RE.search(self._live_title("File", live)) for live in title_matches):
+                return tagged
+            exact_case = [
+                live for live in title_matches
+                if self._live_title("File", live).strip() == str(item.get("source_title", "")).strip()
+            ]
+            if len(exact_case) == 1:
+                return exact_case
             untagged_exact = [
                 live
                 for live in title_matches

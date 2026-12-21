@@ -89,12 +89,6 @@ class TranslationIdEmbedder:
             try:
                 if item["item_type"] in DIV_ID_TYPES:
                     status = self._embed_content_div(item)
-                elif placement in {
-                    "assignment_html_body_end",
-                    "discussion_visible_text_end",
-                    "announcement_visible_text_end",
-                }:
-                    status = self._embed_html_or_topic(item)
                 elif placement == "question_bank_title":
                     status = self._embed_question_bank_title(item)
                 elif placement == "rubric_title":
@@ -195,38 +189,14 @@ class TranslationIdEmbedder:
             raise TranslationIdEmbeddingError(f"Rubric {identifier} has no matching XML title.")
         return title
 
-    def _embed_html_or_topic(self, item):
-        paths = self._existing_paths(item)
-        html_paths = [path for path in paths if path.suffix.lower() in {".html", ".htm"}]
-        if html_paths:
-            if len(html_paths) != 1:
-                raise TranslationIdEmbeddingError(
-                    f"Expected one visible HTML target, found {len(html_paths)}."
-                )
-            return self._append_html_marker(html_paths[0], item["translation_id"])
-        xml_paths = [path for path in paths if path.suffix.lower() in {".xml", ".qti"}]
-        targets = []
-        for path in xml_paths:
-            content = self._read_text(path)
-            if re.search(r"<(?:text|message|description)(?:\s[^>]*)?>", content, re.IGNORECASE):
-                targets.append(path)
-        if len(targets) != 1:
-            raise TranslationIdEmbeddingError(
-                f"Expected one visible topic-text target, found {len(targets)}."
-            )
-        return self._append_xml_text_marker(
-            targets[0], item["translation_id"], ("text", "message", "description")
-        )
-
     def _embed_content_div(self, item, *, validate_only=False):
-        quiz = item["item_type"] == "Quiz"
+        item_type = item["item_type"]
         paths = self._existing_paths(item)
-        targets = ([path for path in paths if path.name == "assessment_meta.xml"] if quiz
-                   else [path for path in paths if path.suffix.lower() in {".html", ".htm"}])
-        if len(targets) != 1:
-            raise TranslationIdEmbeddingError(f"Expected one {item['item_type']} body, found {len(targets)}.")
-        path = targets[0]
-        if quiz:
+        if item_type == "Quiz":
+            targets = [path for path in paths if path.name == "assessment_meta.xml"]
+            if len(targets) != 1:
+                raise TranslationIdEmbeddingError(f"Expected one Quiz body, found {len(targets)}.")
+            path = targets[0]
             tree = etree.parse(str(path), etree.XMLParser(resolve_entities=False, no_network=True, strip_cdata=False))
             root = tree.getroot()
             descriptions = root.findall("{*}description")
@@ -235,24 +205,76 @@ class TranslationIdEmbedder:
                 raise TranslationIdEmbeddingError(f"Unexpected quiz description structure in {path.name}.")
             description = descriptions[0] if descriptions else None
             original = (description.text or "") if description is not None else ""
-        else:
-            original = self._read_text(path)
-        try:
-            updated = with_content_div(original, item["translation_id"])
-        except ValueError as error:
-            raise TranslationIdEmbeddingError(str(error)) from error
-        if updated == original:
-            return "Already Present"
-        if not validate_only:
-            if quiz:
+            try:
+                updated = with_content_div(original, item["translation_id"])
+            except ValueError as error:
+                raise TranslationIdEmbeddingError(str(error)) from error
+            if updated == original:
+                return "Already Present"
+            if not validate_only:
                 if description is None:
                     description = etree.Element(etree.QName(etree.QName(root).namespace, "description"))
                     title = root.find("{*}title")
                     root.insert(root.index(title) + 1 if title is not None else 0, description)
                 description.text = updated
-                updated = etree.tostring(tree, encoding="utf-8", xml_declaration=True).decode("utf-8")
-            self._write_text_atomic(path, updated)
-        return "Inserted"
+                serialized = etree.tostring(tree, encoding="utf-8", xml_declaration=True).decode("utf-8")
+                self._write_text_atomic(path, serialized)
+            return "Inserted"
+
+        html_paths = [path for path in paths if path.suffix.lower() in {".html", ".htm"}]
+        if html_paths:
+            if len(html_paths) != 1:
+                raise TranslationIdEmbeddingError(f"Expected one {item_type} body, found {len(html_paths)}.")
+            path = html_paths[0]
+            original = self._read_text(path)
+            try:
+                updated = with_content_div(original, item["translation_id"])
+            except ValueError as error:
+                raise TranslationIdEmbeddingError(str(error)) from error
+            if updated == original:
+                return "Already Present"
+            if not validate_only:
+                self._write_text_atomic(path, updated)
+            return "Inserted"
+
+        if item_type in {"Discussion", "Announcement"}:
+            xml_paths = [path for path in paths if path.suffix.lower() in {".xml", ".qti"}]
+            topic_targets = []
+            for path in xml_paths:
+                tree = etree.parse(str(path), etree.XMLParser(resolve_entities=False, no_network=True, strip_cdata=False))
+                if tree.docinfo.doctype:
+                    continue
+                root = tree.getroot()
+                matches = [
+                    child for child in root
+                    if isinstance(child.tag, str)
+                    and etree.QName(child).localname.lower() in {"text", "message", "description"}
+                ]
+                if matches:
+                    topic_targets.append((path, tree, matches[0]))
+            if len(topic_targets) != 1:
+                raise TranslationIdEmbeddingError(
+                    f"Expected one {item_type} topic-text target, found {len(topic_targets)}."
+                )
+            path, tree, node = topic_targets[0]
+            if len(node):
+                raise TranslationIdEmbeddingError(
+                    f"Unexpected nested XML markup inside {item_type} body in {path.name}."
+                )
+            original = node.text or ""
+            try:
+                updated = with_content_div(original, item["translation_id"])
+            except ValueError as error:
+                raise TranslationIdEmbeddingError(str(error)) from error
+            if updated == original:
+                return "Already Present"
+            if not validate_only:
+                node.text = updated
+                serialized = etree.tostring(tree, encoding="utf-8", xml_declaration=True).decode("utf-8")
+                self._write_text_atomic(path, serialized)
+            return "Inserted"
+
+        raise TranslationIdEmbeddingError(f"Expected one {item_type} body, found 0.")
 
     def _embed_question_bank_title(self, item):
         targets = [
@@ -330,49 +352,6 @@ class TranslationIdEmbedder:
         self._rewrite_docx(path, archive_entries, archive_comment)
         return "Inserted"
 
-    def _append_html_marker(self, path, translation_id):
-        content = self._read_text(path)
-        markers = self._markers(content)
-        if markers == [translation_id]:
-            return "Already Present"
-        self._require_no_markers(markers, translation_id)
-        marker = f"<p>TranslationID: {translation_id}</p>"
-        match = re.search(r"</body\s*>", content, re.IGNORECASE)
-        if not match:
-            raise TranslationIdEmbeddingError(f"HTML target has no closing body: {path.name}")
-        updated = content[: match.start()] + marker + content[match.start() :]
-        soup = BeautifulSoup(updated, "html.parser")
-        if not soup.body:
-            raise TranslationIdEmbeddingError(f"HTML target is malformed: {path.name}")
-        self._write_text_atomic(path, updated)
-        return "Inserted"
-
-    def _append_xml_text_marker(self, path, translation_id, element_names):
-        content = self._read_text(path)
-        element_pattern = "|".join(re.escape(name) for name in element_names)
-        pattern = re.compile(
-            rf"(<(?:{element_pattern})(?:\s[^>]*)?>)(.*?)(</(?:{element_pattern})>)",
-            re.IGNORECASE | re.DOTALL,
-        )
-        matches = list(pattern.finditer(content))
-        if not matches:
-            raise TranslationIdEmbeddingError(
-                f"XML target has no {'/'.join(element_names)} element: {path.name}"
-            )
-        # The first direct description/message/text is the visible Canvas body.
-        match = matches[0]
-        current = match.group(2)
-        markers = self._markers(current)
-        if markers == [translation_id]:
-            return "Already Present"
-        self._require_no_markers(markers, translation_id)
-        marker = html.escape(f"<p>TranslationID: {translation_id}</p>")
-        updated_value = current + marker
-        updated = content[: match.start(2)] + updated_value + content[match.end(2) :]
-        self._validate_xml(updated, path)
-        self._write_text_atomic(path, updated)
-        return "Inserted"
-
     def _target_markers(self, item):
         placement = item.get("placement", "")
         if placement == "question_bank_title":
@@ -426,6 +405,7 @@ class TranslationIdEmbedder:
                 instance["course_id"] = self.target_course_id
             instance["presence"] = "not_checked"
             instance["id_status"] = "not_checked"
+            instance["detail"] = ""
 
     def _localized_title(self, item):
         module_title = self._module_meta_title(item)

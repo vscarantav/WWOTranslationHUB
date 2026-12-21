@@ -11,14 +11,17 @@ APP_DIR = Path(__file__).resolve().parents[1] / "app"
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
+# pyrefly: ignore[missing-import]
 from core.canvas_translation_id_reconciler import (  # noqa: E402
     APPROVAL_PHRASE,
     CanvasTranslationIdError,
     CanvasTranslationIdReconciler,
-    append_visible_marker,
     format_canvas_filename,
     trusted_canvas_domain_aliases,
 )
+# pyrefly: ignore[missing-import]
+from core.html_translation_ids import with_content_div  # noqa: E402
+# pyrefly: ignore[missing-import]
 from core.translation_id_registry import (  # noqa: E402
     LANGUAGES,
     TranslationIdRegistry,
@@ -204,11 +207,16 @@ class CanvasTranslationIdReconcilerTests(unittest.TestCase):
             ),
         )
 
-    def test_quiz_and_syllabus_payloads_migrate_legacy_markers_and_verify_placement(self):
+    def test_html_item_payloads_migrate_legacy_markers_and_verify_placement(self):
         inventory = self.inventory()
         for mode, language in (("source-register", "EN"), ("target-reconcile", "PTBR")):
-            for kind, code, api_field in (("Quiz", "QZ", "quiz[description]"),
-                                          ("Syllabus", "SY", "course[syllabus_body]")):
+            for kind, code, api_field in (
+                ("Quiz", "QZ", "quiz[description]"),
+                ("Syllabus", "SY", "course[syllabus_body]"),
+                ("Assignment", "AS", "assignment[description]"),
+                ("Discussion", "DI", "message"),
+                ("Announcement", "AN", "message"),
+            ):
                 with self.subTest(mode=mode, kind=kind):
                     tid = f"GS170-{code}-004"
                     entry = registry_item(tid, kind, "Instructions", "instructions")
@@ -216,8 +224,11 @@ class CanvasTranslationIdReconcilerTests(unittest.TestCase):
                     original = '<div class="byui gs170"><ul><li>Read</li></ul></div>'
                     legacy = original + f"<p>TranslationID: {tid}</p>"
                     expected = original.replace("<div ", f'<div id="TranslationID: {tid}" ')
-                    inventory["Quiz"] = [{"id": 10, "title": "Instructions" if language == "EN" else "Consignes",
-                                          "description": legacy}]
+                    title = "Instructions" if language == "EN" else "Consignes"
+                    inventory["Quiz"] = [{"id": 10, "title": title, "description": legacy}]
+                    inventory["Assignment"] = [{"id": 11, "name": title, "description": legacy}]
+                    inventory["Discussion"] = [{"id": 12, "title": title, "message": legacy, "is_announcement": False}]
+                    inventory["Announcement"] = [{"id": 13, "title": title, "message": legacy, "is_announcement": True}]
                     inventory["Course"][0]["syllabus_body"] = legacy
                     reconciler = self.reconciler(mode=mode, language=language)
                     change = reconciler.plan(inventory)["changes"][0]
@@ -226,9 +237,22 @@ class CanvasTranslationIdReconcilerTests(unittest.TestCase):
                     self.assertEqual(change["rollback_payload"], {api_field: legacy})
                     verify = reconciler._is_verified_value
                     self.assertTrue(verify(kind, tid, expected, expected))
+                    self.assertTrue(verify(kind, tid, expected.replace("TranslationID: ", "TranslationID:"), expected))
                     for wrong in (original, legacy, expected + f"<p>TranslationID: {tid}</p>",
                                   expected.replace("<div", "<section").replace("</div>", "</section>")):
                         self.assertFalse(verify(kind, tid, wrong, wrong))
+
+    def test_repeat_run_recognizes_canvas_div_and_case_variant_file_ids(self):
+        tid = "GS170-PG-001"
+        saved = f'<div id="TranslationID:{tid}"><p>Notes</p></div>'
+        expected = saved.replace("TranslationID:", "TranslationID: ")
+        inventory = self.inventory(page_body=saved, filename="Study Guide [GS170-FI-001].docx")
+        inventory["File"].append({"id": 23, "display_name": "study guide [GS170-FI-002].docx"})
+        rec = self.reconciler()
+        changes = rec.plan(inventory)["changes"]
+        self.assertEqual([row["status"] for row in changes[:2]], ["Correct", "Correct"])
+        self.assertTrue(rec._is_verified_value("Page", tid, saved, expected))
+        self.assertFalse(rec._is_verified_value("Page", tid, saved.replace("Notes", "Different"), expected))
 
     def test_multiple_or_conflicting_div_ids_block_page_write(self):
         for content in ('<div id="TranslationID: GS170-PG-002">Other</div>',
@@ -330,6 +354,129 @@ class CanvasTranslationIdReconcilerTests(unittest.TestCase):
         with self.assertRaisesRegex(CanvasTranslationIdError, "write run stopped"):
             reconciler.apply(plan, APPROVAL_PHRASE)
 
+    def test_automatic_apply_skips_unmatched_rows_and_preserves_concurrent_edits(self):
+        self.registry.items.append(registry_item("GS170-QZ-001", "Quiz", "Missing quiz", "manifest:quiz"))
+        inventory = self.inventory()
+        page = dict(inventory["Page"][0], body="<p>New course edit</p>")
+        file = dict(inventory["File"][0])
+        writes = []
+
+        def request(method, url, **kwargs):
+            if "/pages/" in url:
+                self.assertEqual(method, "GET")
+                return FakeResponse(page)
+            self.assertTrue(url.endswith("/files/22"))
+            if method == "PUT":
+                file["display_name"] = kwargs["data"]["name"]
+                writes.append(url)
+            return FakeResponse(file)
+
+        reconciler = self.reconciler(request_func=request)
+        plan = reconciler.plan(inventory)
+        result = reconciler.apply_verified_matches(plan)
+        statuses = {row["translation_id"]: row["write_result"] for row in result["results"]}
+        self.assertEqual(statuses["GS170-QZ-001"], "Skipped")
+        self.assertEqual(statuses["GS170-PG-001"], "Skipped")
+        self.assertEqual(statuses["GS170-FI-001"], "Verified")
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(self.registry.items[-1]["instances"]["EN"]["id_status"], "unmatched")
+
+    def test_automatic_plan_blocks_two_ids_claiming_one_canvas_page(self):
+        self.registry.items.append(registry_item("GS170-PG-002", "Page", "Teaching Notes", "manifest:duplicate"))
+        reconciler = self.reconciler()
+        plan = reconciler.plan(self.inventory())
+        self.assertEqual([row["status"] for row in plan["changes"] if row["item_type"] == "Page"], ["Conflict", "Conflict"])
+
+    def test_canvas_html_verification_ignores_attribute_order_and_only_known_syllabus_script(self):
+        verify = CanvasTranslationIdReconciler._is_verified_value
+        discussion_id = "GS170-DI-001"
+        sent = f'<div id="TranslationID: {discussion_id}"><p><img loading="lazy" src="/files/23" alt="Guide"></p></div>'
+        saved = f'<div id="TranslationID:{discussion_id}"><p><img alt="Guide" src="/files/23" loading="lazy" /></p></div>'
+        self.assertTrue(verify("Discussion", discussion_id, saved, sent))
+        for changed in (
+            saved.replace("/files/23", "/files/99"),
+            saved.replace('alt="Guide"', 'alt="Different"'),
+            saved.replace("<img", "<video"),
+            '<p><img alt="Guide" src="/files/23" loading="lazy" /></p>',
+            f'<p><img alt="Guide" src="/files/23" loading="lazy" /></p><p>TranslationID: {discussion_id}</p>',
+            saved + f"<p>TranslationID: {discussion_id}</p>",
+        ):
+            with self.subTest(changed=changed):
+                self.assertFalse(verify("Discussion", discussion_id, changed, sent))
+
+        syllabus_id = "GS170-SY-001"
+        title = f'<div id="TranslationID: {syllabus_id}"></div>'
+        mobile_script = (
+            '<script src="https://instructure-uploads.s3.amazonaws.com/'
+            'account_123/attachments/456/mobile.js"></script>'
+        )
+        self.assertTrue(verify("Syllabus", syllabus_id, title + mobile_script, title))
+        self.assertTrue(CanvasTranslationIdReconciler._is_restoration_verified("Syllabus", mobile_script, ""))
+        self.assertFalse(verify("Page", syllabus_id, title + mobile_script, title))
+        self.assertFalse(verify("Syllabus", syllabus_id, title + mobile_script.replace("mobile.js", "other.js"), title))
+        self.assertFalse(verify("Syllabus", syllabus_id, title + mobile_script + mobile_script, title))
+        self.assertFalse(verify("Syllabus", syllabus_id, title + mobile_script, title + "<p>Course policy</p>"))
+
+    def test_automatic_verification_failure_keeps_evidence_and_continues_other_items(self):
+        inventory = self.inventory()
+        page = dict(inventory["Page"][0])
+        file = dict(inventory["File"][0])
+        writes = []
+
+        def request(method, url, **kwargs):
+            if method == "PUT":
+                writes.append(url)
+            if "/pages/" in url:
+                return FakeResponse(page)  # Canvas never persists this marker.
+            if method == "PUT":
+                file["display_name"] = kwargs["data"]["name"]
+            return FakeResponse(file)
+
+        reconciler = self.reconciler(request_func=request)
+        result = reconciler.apply_verified_matches(reconciler.plan(inventory))
+        rows = {row["translation_id"]: row for row in result["results"]}
+        self.assertEqual(rows["GS170-PG-001"]["write_result"], "Failed")
+        self.assertTrue(Path(rows["GS170-PG-001"]["rollback_artifact"]).is_file())
+        self.assertEqual(rows["GS170-FI-001"]["write_result"], "Verified")
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(self.registry.items[0]["instances"]["EN"]["id_status"], "write failed")
+
+    def test_target_requires_evidence_of_import_before_the_only_syllabus_write(self):
+        self.registry.items.append(registry_item("GS170-SY-001", "Syllabus", "Course Syllabus", "course:syllabus"))
+        reconciler = self.reconciler(
+            mode="target-reconcile", language="PTBR",
+            request_func=lambda *args, **kwargs: self.fail("Empty target should receive no requests"),
+        )
+        empty_course = [{"id": 456, "name": "Target", "syllabus_body": ""}]
+        plan = reconciler.plan({"Course": empty_course})
+        self.assertTrue(plan["target_content_missing"])
+        syllabus = next(row for row in plan["changes"] if row["item_type"] == "Syllabus")
+        self.assertEqual(syllabus["status"], "Audit Only")
+        reconciler.apply_verified_matches(plan)
+
+        tagged_page = {
+            "page_id": 81, "title": "New title", "url": "new-slug",
+            "body": "<p>TranslationID: GS170-PG-001</p>",
+        }
+        plan = reconciler.plan({"Course": empty_course, "Page": [tagged_page]})
+        self.assertFalse(plan["target_content_missing"])
+        self.assertEqual(plan["changes"][0]["status"], "Missing")
+        tagged_page["body"] = plan["changes"][0]["proposed_value"]
+        self.assertEqual(reconciler.plan({"Course": empty_course, "Page": [tagged_page]})["changes"][0]["status"], "Correct")
+
+    def test_case_distinct_files_match_their_exact_canvas_names(self):
+        entries = [
+            registry_item("GS170-FI-010", "File", "gateway.png", "file:lower"),
+            registry_item("GS170-FI-011", "File", "Gateway.png", "file:upper"),
+        ]
+        self.registry = TranslationIdRegistry("GS170", "123", entries)
+        plan = self.reconciler().plan({"File": [
+            {"id": 91, "display_name": "Gateway.png", "folder_id": 1},
+            {"id": 92, "display_name": "gateway.png", "folder_id": 1},
+        ]})
+        self.assertEqual([row["live_id"] for row in plan["changes"]], ["92", "91"])
+        self.assertEqual(plan["summary"], {"Missing": 2})
+
     def test_target_mode_only_updates_selected_language_instance(self):
         reconciler = self.reconciler(mode="target-reconcile", language="PTBR")
         inventory = self.inventory()
@@ -361,30 +508,30 @@ class CanvasTranslationIdReconcilerTests(unittest.TestCase):
             "Guide [GS170-FI-001].docx",
         )
         self.assertEqual(
-            append_visible_marker("<body>Text</body>", "GS170-PG-001"),
-            "<body>Text<p>TranslationID: GS170-PG-001</p></body>",
+            with_content_div("<body>Text</body>", "GS170-PG-001"),
+            '<body><div id="TranslationID: GS170-PG-001">Text</div></body>',
         )
         self.assertEqual(
-            append_visible_marker(
+            with_content_div(
                 "<body>Text<p>TranslationID: GS170-PG-002</p></body>",
                 "GS170-PG-001",
                 retired_ids=["GS170-PG-002"],
             ),
-            "<body>Text<p>TranslationID: GS170-PG-001</p></body>",
+            '<body><div id="TranslationID: GS170-PG-001">Text</div></body>',
         )
         self.assertEqual(
-            append_visible_marker(
+            with_content_div(
                 '<p>Overview</p><script src="mobile.js"></script>',
                 "GS170-AS-001",
             ),
-            '<p>Overview</p><p>TranslationID: GS170-AS-001</p><script src="mobile.js"></script>',
+            '<div id="TranslationID: GS170-AS-001"><p>Overview</p></div><script src="mobile.js"></script>',
         )
         self.assertEqual(
-            append_visible_marker(
+            with_content_div(
                 '<body><p>Overview</p><script src="mobile.js"></script></body>',
                 "GS170-PG-001",
             ),
-            '<body><p>Overview</p><p>TranslationID: GS170-PG-001</p><script src="mobile.js"></script></body>',
+            '<body><div id="TranslationID: GS170-PG-001"><p>Overview</p></div><script src="mobile.js"></script></body>',
         )
 
     def test_apply_verifies_with_trailing_script(self):
@@ -501,6 +648,7 @@ class CanvasTranslationIdReconcilerTests(unittest.TestCase):
         }
         writes = []
         corrupt_criteria = False
+        assignment = {"id": 77, "points_possible": 4, "rubric_settings": {"id": 55, "use_for_grading": True}}
 
         def request(method, url, **kwargs):
             if url.endswith("/courses/123"):
@@ -510,6 +658,10 @@ class CanvasTranslationIdReconcilerTests(unittest.TestCase):
                 return FakeResponse({"manage_rubrics": True})
             if url.endswith("/rubrics"):
                 return FakeResponse([{"id": 55, "title": live["title"]}])
+            if url.endswith("/assignments"):
+                return FakeResponse([deepcopy(assignment)])
+            if url.endswith("/assignments/77"):
+                return FakeResponse(deepcopy(assignment))
             if url.endswith("/rubrics/55"):
                 if method == "PUT":
                     payload = kwargs["data"]
@@ -528,8 +680,6 @@ class CanvasTranslationIdReconcilerTests(unittest.TestCase):
             return FakeResponse([])
 
         with patch.dict("os.environ", {"TRANSLATION_ID_RUBRIC_STAGING_COURSE_IDS": ""}):
-            self.assertEqual(self.reconciler(request).plan()["summary"], {"Audit Only": 1})
-        with patch.dict("os.environ", {"TRANSLATION_ID_RUBRIC_STAGING_COURSE_IDS": "999, 123"}):
             reconciler = self.reconciler(request)
         plan = reconciler.plan()
         change = plan["changes"][0]
@@ -542,6 +692,11 @@ class CanvasTranslationIdReconcilerTests(unittest.TestCase):
             reconciler.apply(plan, APPROVAL_PHRASE)
         self.assertEqual(writes, [])
         live["title"] = "Project"
+        assignment["points_possible"] = 7
+        with self.assertRaisesRegex(CanvasTranslationIdError, "changed after planning"):
+            reconciler.apply(plan, APPROVAL_PHRASE)
+        self.assertFalse(writes)
+        assignment["points_possible"] = 4
         result = reconciler.apply(plan, APPROVAL_PHRASE)
         self.assertEqual(result["results"][0]["write_result"], "Verified")
         instance = self.registry.items[0]["instances"]["EN"]

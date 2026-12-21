@@ -358,6 +358,92 @@ class TranslationIdRegistryTests(unittest.TestCase):
         self.assertFalse(any(target.parent.glob("*.tmp")))
         json.loads(target.read_text(encoding="utf-8"))
 
+    def test_classifies_imsdt_topics_with_announcement_topic_meta_as_announcements(self):
+        manifest_path = self.root / "imsmanifest.xml"
+        manifest = manifest_path.read_text(encoding="utf-8")
+        manifest = manifest.replace(
+            "  </resources>",
+            '    <resource identifier="ann-topic-1" type="imsdt_xmlv1p1">\n'
+            '      <file href="ann-topic-1.xml" />\n'
+            '      <dependency identifierref="ann-meta-1" />\n'
+            "    </resource>\n"
+            '    <resource identifier="ann-meta-1" type="associatedcontent/imscc_xmlv1p1/learning-application-resource" href="ann-meta-1.xml">\n'
+            '      <file href="ann-meta-1.xml" />\n'
+            "    </resource>\n"
+            '    <resource identifier="disc-topic-1" type="imsdt_xmlv1p1">\n'
+            '      <file href="disc-topic-1.xml" />\n'
+            '      <dependency identifierref="disc-meta-1" />\n'
+            "    </resource>\n"
+            '    <resource identifier="disc-meta-1" type="associatedcontent/imscc_xmlv1p1/learning-application-resource" href="disc-meta-1.xml">\n'
+            '      <file href="disc-meta-1.xml" />\n'
+            "    </resource>\n"
+            "  </resources>",
+        )
+        manifest_path.write_text(manifest, encoding="utf-8")
+        self._write(
+            "ann-topic-1.xml",
+            "<topic><title>Use Your Program Plan to Register For Your Next Class</title><text>Register soon.</text></topic>",
+        )
+        self._write(
+            "ann-meta-1.xml",
+            "<topicMeta identifier='ann-meta-1'><topic_id>ann-topic-1</topic_id><title>Use Your Program Plan to Register For Your Next Class</title><type>announcement</type></topicMeta>",
+        )
+        self._write(
+            "disc-topic-1.xml",
+            "<topic><title>W01 Icebreaker</title><text>Introduce yourself.</text></topic>",
+        )
+        self._write(
+            "disc-meta-1.xml",
+            "<topicMeta identifier='disc-meta-1'><topic_id>disc-topic-1</topic_id><title>W01 Icebreaker</title><type>topic</type></topicMeta>",
+        )
+
+        registry = self._build()
+        by_key = {item["stable_key"]: item for item in registry.items}
+
+        ann = by_key["manifest:ann-topic-1"]
+        self.assertEqual(ann["item_type"], "Announcement")
+        self.assertEqual(ann["placement"], "announcement_visible_text_end")
+        self.assertEqual(ann["translation_id"], "GS170-AN-001")
+        self.assertEqual(ann["package_paths"], ["ann-topic-1.xml"])
+        self.assertNotIn("manifest:ann-meta-1", by_key)
+
+        disc = by_key["manifest:disc-topic-1"]
+        self.assertEqual(disc["item_type"], "Discussion")
+        self.assertEqual(disc["placement"], "discussion_visible_text_end")
+        self.assertTrue(disc["translation_id"].startswith("GS170-DI-"))
+        self.assertNotIn("manifest:disc-meta-1", by_key)
+
+    def test_classifies_discussion_titled_assignment_with_non_discussion_submission_as_assignment(self):
+        manifest_path = self.root / "imsmanifest.xml"
+        manifest = manifest_path.read_text(encoding="utf-8")
+        manifest = manifest.replace(
+            "  </resources>",
+            """    <resource identifier="assign-disc-title"
+      type="associatedcontent/imscc_xmlv1p1/learning-application-resource"
+      href="assign-disc-title/w02-discussion-virtual-talent-show.html">
+      <file href="assign-disc-title/w02-discussion-virtual-talent-show.html" />
+      <file href="assign-disc-title/assignment_settings.xml" />
+    </resource>
+  </resources>""",
+        )
+        manifest_path.write_text(manifest, encoding="utf-8")
+        self._write(
+            "assign-disc-title/assignment_settings.xml",
+            "<assignment identifier='assign-disc-title'><title>W02 Discussion: Virtual Talent Show</title><submission_types>online_text_entry</submission_types></assignment>",
+        )
+        self._write(
+            "assign-disc-title/w02-discussion-virtual-talent-show.html",
+            "<html><body>Submit your discussion reflection.</body></html>",
+        )
+
+        registry = self._build()
+        by_key = {item["stable_key"]: item for item in registry.items}
+
+        item = by_key["manifest:assign-disc-title"]
+        self.assertEqual(item["item_type"], "Assignment")
+        self.assertEqual(item["placement"], "assignment_html_body_end")
+        self.assertTrue(item["translation_id"].startswith("GS170-AS-"))
+
     def test_rejects_registry_for_another_course(self):
         existing = self._build().to_dict()
         existing["course_code"] = "OTHER101"

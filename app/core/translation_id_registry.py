@@ -83,6 +83,7 @@ def empty_language_instance(language: str) -> Dict[str, Any]:
         "url": None,
         "presence": "pending" if source else "not_translated",
         "id_status": "pending" if source else "not_checked",
+        "detail": "",
     }
 
 
@@ -409,6 +410,11 @@ class TranslationIdRegistryBuilder:
         files_meta_names = self._files_meta_names()
 
         resources = manifest.find_all("resource")
+        resources_by_id = {
+            str(resource.get("identifier", "")).strip(): resource
+            for resource in resources
+            if str(resource.get("identifier", "")).strip()
+        }
         assessment_ids = {
             resource.get("identifier", "")
             for resource in resources
@@ -459,9 +465,17 @@ class TranslationIdRegistryBuilder:
                 placement = "question_bank_title"
                 title = self._bank_title(paths) or title
             elif resource_type.startswith("imsdt_"):
-                item_type = "Discussion"
-                placement = "discussion_visible_text_end"
-                title = title or self._title_from_paths(paths)
+                dep_paths = self._dependency_paths(resource, resources_by_id)
+                if self._is_announcement_topic([*paths, *dep_paths]):
+                    item_type = "Announcement"
+                    placement = "announcement_visible_text_end"
+                else:
+                    item_type = "Discussion"
+                    placement = "discussion_visible_text_end"
+                title = title or self._title_from_paths([*paths, *dep_paths])
+                for dep_path in dep_paths:
+                    consumed_paths.add(dep_path)
+                    consumed_paths.add(self._disk_sanitized_path(dep_path))
             elif href.startswith("web_resources/") and href:
                 item_type = "File"
                 placement = (
@@ -852,11 +866,7 @@ class TranslationIdRegistryBuilder:
         return sorted(collected, key=str.casefold)
 
     def _assignment_kind(self, paths: Sequence[str], title: str) -> str:
-        haystack = " ".join([title, *paths]).casefold()
-        if "announcement" in haystack:
-            return "Announcement"
-        if "discussion" in haystack:
-            return "Discussion"
+        has_explicit_non_discussion_submission = False
         for relpath in paths:
             if not relpath.lower().endswith(".xml"):
                 continue
@@ -867,11 +877,63 @@ class TranslationIdRegistryBuilder:
             except OSError:
                 continue
             lowered = content.casefold()
-            if "<is_announcement>true" in lowered or "<announcement>true" in lowered:
+            if (
+                "<is_announcement>true" in lowered
+                or "<announcement>true" in lowered
+                or "<type>announcement</type>" in lowered
+            ):
                 return "Announcement"
             if "<discussion_topic" in lowered or "<topicmeta" in lowered:
                 return "Discussion"
+            match = re.search(r"<submission_types>([^<]+)</submission_types>", lowered)
+            if match:
+                sub_types = {
+                    token.strip()
+                    for token in re.split(r"[\s,]+", match.group(1))
+                    if token.strip()
+                }
+                if "discussion_topic" in sub_types:
+                    return "Discussion"
+                if sub_types:
+                    has_explicit_non_discussion_submission = True
+        if has_explicit_non_discussion_submission:
+            return "Assignment"
+        haystack = " ".join([title, *paths]).casefold()
+        if "announcement" in haystack:
+            return "Announcement"
+        if "discussion" in haystack:
+            return "Discussion"
         return "Assignment"
+
+    def _dependency_paths(self, resource, resources_by_id: Mapping[str, Any]) -> List[str]:
+        collected = []
+        for dependency in resource.find_all("dependency"):
+            ref = str(dependency.get("identifierref", "")).strip()
+            target = resources_by_id.get(ref)
+            if target is not None:
+                collected.extend(self._resource_paths(target))
+        return sorted(set(collected), key=str.casefold)
+
+    def _is_announcement_topic(self, paths: Sequence[str]) -> bool:
+        for relpath in paths:
+            if not relpath.lower().endswith(".xml"):
+                continue
+            path = self.course_root / Path(relpath)
+            if not path.is_file():
+                continue
+            try:
+                soup = self._read_xml(path)
+            except TranslationIdRegistryError:
+                continue
+            for tag_name, expected in (
+                ("type", "announcement"),
+                ("is_announcement", "true"),
+                ("announcement", "true"),
+            ):
+                tag = soup.find(tag_name)
+                if tag and tag.get_text(strip=True).casefold() == expected:
+                    return True
+        return False
 
     def _resource_paths(self, resource) -> List[str]:
         paths = []

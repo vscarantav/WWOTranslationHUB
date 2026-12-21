@@ -4,6 +4,8 @@ Status: Implemented in code; disposable-course staging verification pending
 Date: 2026-11-23  
 Scope: new Canvas IMSCC translations, source registration, packaging, target reconciliation, multilingual auditing, and Classic Question Bank renaming
 
+The current automatic Hub workflow is described in section 23. It supersedes the interactive course-code, approval, and login steps in the original plan below.
+
 ## 1. Objective
 
 Create one permanent, language-neutral identity for every logical Canvas item in a new translation project. Register that identity in the English master, reuse it in every translated course, and produce an audit that compares the same item across English, Portuguese, Spanish, and French.
@@ -456,7 +458,7 @@ For a target run, require:
 
 - Launch Chromium in visible/headful mode.
 - Use a dedicated local persistent profile outside tracked repository data.
-- Open `https://byui.instructure.com/login/canvas` and pause while the user enters Canvas/SSO credentials. Require the exact successful-login URL `https://byui.instructure.com/?login_success=1`; after verification, open `https://byupw.instructure.com/accounts/139` before navigating to the selected course's Question Banks page.
+- Open `https://byui.instructure.com/login/canvas` and pause while the user enters Canvas/SSO credentials. Require the exact successful-login URL `https://byui.instructure.com/?login_success=1`; after verification, open `https://byui.instructure.com/accounts/270930000000000139` and follow the authenticated account redirect before navigating to the selected course's Question Banks page.
 - Never request the password through Tkinter, CLI arguments, `.env`, logs, or configuration files.
 - Never commit cookies, local storage, browser cache, or session artifacts.
 - If the session expires, return to the login checkpoint.
@@ -803,5 +805,11 @@ Production writes remain disabled by default through the `TRANSLATION_ID_LIVE_WR
 
 Rubrics reuse their existing `COURSE-RU-000` registry IDs. After translation, the Hub adds the suffix to each direct rubric title in `course_settings/rubrics.xml`, for example `Project Rubric — TranslationID: GS170-RU-001`. Assignment references retain their exported identifiers. The English-master and post-import target reconciliation steps use the Canvas Rubrics API to verify the same ID and record course-specific evidence.
 
-The [Canvas Rubrics API documentation](https://canvas.instructure.com/doc/api/rubrics.html#method.rubrics.update) describes a title-only update. The [published Canvas rubric model](https://github.com/instructure/canvas-lms/blob/master/app/models/rubric.rb) can rebuild scoring data when criteria are omitted. For staging, set `TRANSLATION_ID_RUBRIC_STAGING_COURSE_IDS` to a comma-separated list of disposable Canvas course IDs and use the existing live-write approval flow. The Hub compares the rubric ID, criteria, total points, and associations before and after any approved write and stops on drift. Use disposable rubrics with criteria and assignment links to validate the behavior on the intended Canvas tenant before approving any broader rollout.
+The [Canvas Rubrics API documentation](https://canvas.instructure.com/doc/api/rubrics.html#method.rubrics.update) describes a title-only update. The [published Canvas rubric model](https://github.com/instructure/canvas-lms/blob/master/app/models/rubric.rb) can rebuild scoring data when criteria are omitted. Live English registration is approved for each selected course before link mapping. For post-import target rubric writes, set `TRANSLATION_ID_RUBRIC_STAGING_COURSE_IDS` to a comma-separated list of disposable Canvas course IDs and enable live writes. The Hub compares the rubric ID, criteria, total points, and associations before and after a write and stops on drift. English registration also checks the grading settings of linked assignments before and after each rename.
+
+## 23. Automatic Hub Workflow
+
+The Hub derives the ID prefix from IMSCC metadata and reuses an established registry for the selected source course when it can identify one. If the export lacks a usable course code, it derives a prefix from the Canvas course ID or manifest identity. ID generation, package embedding, and the initial audit report run without approval dialogs.
+
+The Hub checks the English master before translation and the selected target after import. When `TRANSLATION_ID_LIVE_WRITES_ENABLED` is enabled, it updates only unambiguous eligible matches. Unmatched items, conflicts, and API errors are recorded in the audit. English bank registration can open BYU-I sign-in when the saved session expires. It checks the live edit control for each bank, including Unfiled Questions, and verifies each new title after reload. Target reconciliation uses saved authentication. The existing manual import checkpoint establishes when the target course is ready.
 

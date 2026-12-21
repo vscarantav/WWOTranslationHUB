@@ -9,6 +9,7 @@ import json
 import re
 import threading
 from datetime import datetime
+from pathlib import Path
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
@@ -37,13 +38,11 @@ from core.language_config import (
 from core.translation_id_registry import (
     TranslationIdRegistry,
     TranslationIdRegistryBuilder,
+    TranslationIdRegistryError,
     normalize_course_code,
 )
 from core.translation_id_embedder import TranslationIdEmbedder
-from core.canvas_translation_id_reconciler import (
-    APPROVAL_PHRASE,
-    CanvasTranslationIdReconciler,
-)
+from core.canvas_translation_id_reconciler import SUPPORTED_API_TYPES, CanvasTranslationIdReconciler
 from core.canvas_question_bank_renamer import CanvasQuestionBankRenamer
 
 class TranslationController:
@@ -109,7 +108,6 @@ class TranslationController:
         source_course_id=None,
         source_course_url=None,
         target_course_url=None,
-        translation_id_interaction_callback=None,
         translation_id_live_writes_enabled=None,
         initialize_workspace=True,
     ):
@@ -127,7 +125,6 @@ class TranslationController:
         self.source_course_id = str(source_course_id).strip() if source_course_id else None
         self.source_course_url = str(source_course_url).strip() if source_course_url else None
         self.target_course_url = str(target_course_url).strip() if target_course_url else None
-        self.translation_id_interaction_callback = translation_id_interaction_callback
         if translation_id_live_writes_enabled is None:
             translation_id_live_writes_enabled = os.getenv(
                 "TRANSLATION_ID_LIVE_WRITES_ENABLED", ""
@@ -212,19 +209,11 @@ class TranslationController:
             return None
         if not self.workspace.output_dir:
             raise RuntimeError("Translation ID inventory requires an extracted IMSCC workspace.")
-        course_code = self.translation_id_course_code or normalize_course_code(
-            getattr(self.workspace, "course_code", "")
-        )
         source_course_id = self.source_course_id or getattr(
             self.workspace, "source_course_id", None
         )
-        registry_dir = os.path.join(self.hub_dir, "Translation ID Registries")
-        registry_path = os.path.join(registry_dir, f"{course_code}.json")
-        persisted_registry = (
-            TranslationIdRegistry.load(registry_path)
-            if os.path.exists(registry_path)
-            else None
-        )
+        registry_path, persisted_registry = self._translation_id_registry_location(source_course_id)
+        course_code = registry_path.stem
         source_registry = TranslationIdRegistryBuilder(
             self.workspace.original_dir,
             course_code,
@@ -260,6 +249,50 @@ class TranslationController:
         )
         return registry
 
+    def _translation_id_registry_location(self, source_course_id):
+        directory = Path(self.hub_dir) / "Translation ID Registries"
+        if self.translation_id_course_code:
+            path = directory / f"{self.translation_id_course_code}.json"
+            return path, TranslationIdRegistry.load(path) if path.exists() else None
+
+        raw_code = getattr(self.workspace, "course_code", "")
+        try:
+            code = normalize_course_code(raw_code)
+        except TranslationIdRegistryError:
+            code = ""
+        if source_course_id:
+            fallback = f"CANVAS{source_course_id}"
+        else:
+            manifest = self.workspace._read_source_text("imsmanifest.xml") or ""
+            root = BeautifulSoup(manifest, "xml").find("manifest")
+            identity = (root.get("identifier") if root else None) or manifest
+            fallback = "IMSCC" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12].upper()
+        fallback_path = directory / f"{fallback}.json"
+        preferred = directory / f"{code}.json" if code and code != "UNKNOWN" else fallback_path
+        for path in dict.fromkeys((preferred, fallback_path)):
+            if path.exists():
+                registry = TranslationIdRegistry.load(path)
+                if registry.source_course_id == source_course_id:
+                    return path, registry
+
+        if source_course_id:
+            # Older runs let the operator choose a custom prefix. Preserve it
+            # when the selected Canvas course has one established registry.
+            prior = []
+            for path in directory.glob("*.json"):
+                try:
+                    registry = TranslationIdRegistry.load(path)
+                except (OSError, TranslationIdRegistryError):
+                    continue
+                if registry.source_course_id == source_course_id:
+                    prior.append((path, registry))
+            if len(prior) == 1:
+                return prior[0]
+        new_path = fallback_path if preferred.exists() else preferred
+        if new_path.exists():
+            raise TranslationIdRegistryError(f"Translation ID registry path {new_path.name} belongs to another course.")
+        return new_path, None
+
     def embed_translation_ids(self, *, include_rubrics=True):
         """Embed package IDs, with rubric titles finalized after translation."""
         if not getattr(self, "enable_translation_ids", False):
@@ -280,179 +313,85 @@ class TranslationController:
         )
         return result
 
-    def _translation_id_interaction(self, kind, **payload):
-        if self.translation_id_interaction_callback is None:
-            raise RuntimeError(
-                "Translation ID live work requires an interactive approval callback."
-            )
-        return self.translation_id_interaction_callback({"kind": kind, **payload})
-
-    def _question_bank_login_checkpoint(self, payload):
-        return bool(
-            self._translation_id_interaction(
-                "canvas_login_checkpoint",
-                checkpoint=payload,
-            )
-        )
-
-    def _require_translation_id_live_writes(self):
-        if getattr(self, "translation_id_live_writes_enabled", False):
-            return
-        raise RuntimeError(
-            "Translation ID live writes are disabled until the disposable-course "
-            "staging verification is complete. Set "
-            "TRANSLATION_ID_LIVE_WRITES_ENABLED=true only for that controlled "
-            "verification or after it has been approved for production."
-        )
-
-    def _plan_question_bank_registration(self, course_url, language, mode, stage):
-        expected_banks = [
-            item
-            for item in self.translation_id_registry.items
-            if item.get("item_type") == "Question Bank" and not item.get("retired")
-        ]
-        if not expected_banks:
-            self._log(f"[Translation IDs] {stage}: no Question Banks to register.")
-            return None, {"status": "not_applicable", "changes": []}
-        renamer = CanvasQuestionBankRenamer(
-            self.translation_id_registry,
-            course_url,
-            language,
-            mode,
-            rollback_root=os.path.join(self.hub_dir, "Translation ID Rollbacks"),
-        )
-        live_banks = renamer.discover(self._question_bank_login_checkpoint)
-        plan = renamer.plan(live_banks)
-        return renamer, plan
-
-    def _approve_question_bank_plan(self, plan, stage):
-        if plan.get("status") == "not_applicable":
-            return APPROVAL_PHRASE
-        return self._translation_id_interaction(
-            "question_bank_plan",
-            stage=stage,
-            plan=plan,
-            approval_phrase=APPROVAL_PHRASE,
-        )
-
-    def _apply_question_bank_registration(self, renamer, plan, stage):
-        if renamer is None:
-            return {"status": "not_applicable"}
-        result = renamer.apply(
-            plan,
-            APPROVAL_PHRASE,
-            self._question_bank_login_checkpoint,
-        )
-        self.translation_id_registry.save(self.translation_id_registry_path)
-        self._log(f"[Translation IDs] {stage}: Question Bank writes verified.")
-        return result
-
-    def _request_question_bank_approval(self, plan, stage, mode):
-        approval = self._approve_question_bank_plan(plan, stage)
-        if approval != APPROVAL_PHRASE:
-            if mode == "source-register":
-                raise RuntimeError(
-                    "English Question Bank registration was not approved; translation stopped before link mapping."
-                )
-            self._log(f"[Translation IDs] {stage}: Question Bank changes deferred.")
-            return False
-        return True
-
     def register_source_canvas_ids(self):
-        """Register and verify English REST objects and Question Banks."""
-        if not getattr(self, "enable_translation_ids", False):
-            return None
-        if not self.source_course_url:
-            raise RuntimeError("English Canvas course URL is required for Translation IDs.")
-        reconciler = CanvasTranslationIdReconciler(
-            self.translation_id_registry,
-            self.source_course_url,
-            "EN",
-            "source-register",
-            rollback_root=os.path.join(self.hub_dir, "Translation ID Rollbacks"),
+        return self._run_canvas_id_reconciliation(
+            getattr(self, "source_course_url", None), "EN", "source-register"
         )
-        rest_plan = reconciler.plan()
-        bank_renamer, bank_plan = self._plan_question_bank_registration(
-            self.source_course_url,
-            "EN",
-            "source-register",
-            "English master registration",
-        )
-        self.translation_id_registry.save(self.translation_id_registry_path)
-        rest_approval = self._translation_id_interaction(
-            "rest_plan",
-            stage="English master registration",
-            plan=rest_plan,
-            approval_phrase=APPROVAL_PHRASE,
-        )
-        if rest_approval != APPROVAL_PHRASE:
-            raise RuntimeError(
-                "English master registration was not approved; translation stopped before link mapping."
-            )
-        self._request_question_bank_approval(
-            bank_plan,
-            "English master registration",
-            "source-register",
-        )
-        self._require_translation_id_live_writes()
-        if bank_renamer is not None:
-            bank_renamer.validate_plan_for_apply(bank_plan)
-        rest_result = reconciler.apply(rest_plan, rest_approval)
-        self.translation_id_registry.save(self.translation_id_registry_path)
-        bank_result = self._apply_question_bank_registration(
-            bank_renamer,
-            bank_plan,
-            "English master registration",
-        )
-        return {"rest": rest_result, "question_banks": bank_result}
 
     def reconcile_target_canvas_ids(self):
-        """Verify/repair the imported target course after the import checkpoint."""
-        if not getattr(self, "enable_translation_ids", False):
+        return self._run_canvas_id_reconciliation(
+            getattr(self, "target_course_url", None), self.target_language, "target-reconcile"
+        )
+
+    def _run_canvas_id_reconciliation(self, course_url, language, mode):
+        """Record Canvas evidence independently of package generation."""
+        if not getattr(self, "enable_translation_ids", False) or not course_url:
             return None
-        if not self.target_course_url:
-            raise RuntimeError("Target Canvas course URL is required for Translation IDs.")
-        reconciler = CanvasTranslationIdReconciler(
-            self.translation_id_registry,
-            self.target_course_url,
-            self.target_language,
-            "target-reconcile",
-            rollback_root=os.path.join(self.hub_dir, "Translation ID Rollbacks"),
-        )
-        rest_plan = reconciler.plan()
-        bank_renamer, bank_plan = self._plan_question_bank_registration(
-            self.target_course_url,
-            self.target_language,
-            "target-reconcile",
-            f"{self.target_language} target reconciliation",
-        )
-        self.translation_id_registry.save(self.translation_id_registry_path)
-        rest_approval = self._translation_id_interaction(
-            "rest_plan",
-            stage=f"{self.target_language} target reconciliation",
-            plan=rest_plan,
-            approval_phrase=APPROVAL_PHRASE,
-        )
-        if rest_approval != APPROVAL_PHRASE:
-            self._log("[Translation IDs] Target REST changes deferred by the user.")
-            return {"status": "deferred", "rest_plan": rest_plan, "question_bank_plan": bank_plan}
-        if not self._request_question_bank_approval(
-            bank_plan,
-            f"{self.target_language} target reconciliation",
-            "target-reconcile",
+        rollback_root = os.path.join(self.hub_dir, "Translation ID Rollbacks")
+        write_enabled = self.translation_id_live_writes_enabled
+        registry = self.translation_id_registry
+
+        def reconcile_rest():
+            reconciler = CanvasTranslationIdReconciler(
+                registry, course_url, language, mode, rollback_root=rollback_root
+            )
+            plan = reconciler.plan()
+            self._log(f"[Translation IDs] {language} Canvas REST: {plan['summary']}")
+            if plan.get("target_content_missing"):
+                self._log(f"[Translation IDs] {language}: No imported content matched. Check the selected Canvas course and import.")
+            if write_enabled:
+                result = reconciler.apply_verified_matches(plan)
+                for row in result.get("results", []):
+                    if row.get("write_result") == "Failed":
+                        self._log(f"[Translation IDs] {language} {row['translation_id']}: {row['detail']}")
+                return result
+            for change in plan["changes"]:
+                if change["status"] == "Missing":
+                    registry.update_instance(
+                        change["translation_id"], language, id_status="audit only",
+                        detail="Canvas Translation ID writes are disabled in this installation.",
+                    )
+            return plan
+
+        def reconcile_banks():
+            if not any(
+                item["item_type"] == "Question Bank" and not item.get("retired")
+                and (language != "EN" or item.get("source_present") is not False)
+                for item in registry.items
+            ):
+                return {"status": "not_applicable"}
+            renamer = CanvasQuestionBankRenamer(
+                registry, course_url, language, mode, rollback_root=rollback_root
+            )
+            result = renamer.reconcile_saved_session(
+                write_enabled=write_enabled, allow_login=mode == "source-register" and write_enabled
+            )
+            self._log(f"[Translation IDs] {language} Question Banks: {result['summary']}")
+            return result
+
+        results = {}
+        for stage, operation, item_types in (
+            ("rest", reconcile_rest, SUPPORTED_API_TYPES),
+            ("question_banks", reconcile_banks, {"Question Bank"}),
         ):
-            return {"status": "deferred", "rest_plan": rest_plan, "question_bank_plan": bank_plan}
-        self._require_translation_id_live_writes()
-        if bank_renamer is not None:
-            bank_renamer.validate_plan_for_apply(bank_plan)
-        rest_result = reconciler.apply(rest_plan, rest_approval)
-        self.translation_id_registry.save(self.translation_id_registry_path)
-        bank_result = self._apply_question_bank_registration(
-            bank_renamer,
-            bank_plan,
-            f"{self.target_language} target reconciliation",
-        )
-        return {"rest": rest_result, "question_banks": bank_result}
+            try:
+                results[stage] = operation()
+            except Exception as error:
+                detail = f"Canvas {stage} reconciliation stopped: {error}"
+                self._log(f"[Translation IDs] {language}: {detail}")
+                results[stage] = {"status": "needs_review", "detail": detail}
+                for item in registry.items:
+                    if (
+                        item["item_type"] in item_types and not item.get("retired")
+                        and (language != "EN" or item.get("source_present") is not False)
+                        and item["instances"][language].get("id_status")
+                        not in {"correct", "verified", "conflict", "unmatched", "duplicate", "write failed", "audit only"}
+                    ):
+                        registry.update_instance(
+                            item["translation_id"], language, id_status="needs review", detail=detail
+                        )
+        registry.save(self.translation_id_registry_path)
+        return results
 
     def _clear_logs(self):
         log_files = ["translation_log.txt"]
@@ -1889,6 +1828,7 @@ if __name__ == "__main__":
     parser.add_argument("--file", help="Specific file to translate")
     parser.add_argument("--dir", help="Directory folder to process")
     parser.add_argument("--imscc", help="IMSCC course package to process")
+    parser.add_argument("--source-course-url", help="English Canvas master URL for IMSCC registration")
     parser.add_argument("--lang", choices=SUPPORTED_TARGET_LANGUAGES, help="Target Language")
     
     args = parser.parse_args()
@@ -1902,7 +1842,15 @@ if __name__ == "__main__":
             print("Invalid language selected. Defaulting to PTBR.")
             target_language = "PTBR"
             
-    controller = TranslationController(target_language=target_language, input_dir=args.dir, imscc_path=args.imscc)
+    source_url = args.source_course_url
+    if args.imscc and not args.file and not source_url:
+        source_url = input("English Canvas master course URL: ").strip()
+        if not source_url:
+            parser.error("An English Canvas master course URL is required for IMSCC registration.")
+    controller = TranslationController(
+        target_language=target_language, input_dir=args.dir, imscc_path=args.imscc,
+        enable_translation_ids=bool(args.imscc), source_course_url=source_url,
+    )
     
     if args.file:
         controller.process_file(args.file)

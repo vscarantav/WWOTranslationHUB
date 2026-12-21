@@ -13,6 +13,10 @@ These instructions apply to every agent working anywhere in this repository.
 
 `NEXT_IMPROVEMENTS.md` is the single source of truth for the project's future-work backlog. Detailed architecture and current implementation contracts remain in `app/App_Architecture.json`.
 
+## HTML Translation ID placement
+
+Never write a visible `<p>TranslationID: ...</p>` paragraph into any HTML-bearing Canvas content (`Page`, `Quiz`, `Syllabus`, `Assignment`, `Discussion`, `Announcement`). All HTML Translation IDs must be stored invisibly on the outer `<div id="TranslationID: COURSE-TYPE-000">` element using `with_content_div()` in `app/core/html_translation_ids.py`, migrating any legacy standalone `<p>TranslationID: ...</p>` paragraph into the outer content `div`.
+
 ## Commit classification
 
 Every commit created by an agent must identify exactly one primary category at the start of its subject:

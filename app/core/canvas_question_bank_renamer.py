@@ -30,7 +30,9 @@ class CanvasQuestionBankError(RuntimeError):
 
 CANVAS_LOGIN_URL = "https://byui.instructure.com/login/canvas"
 CANVAS_LOGIN_SUCCESS_URL = "https://byui.instructure.com/?login_success=1"
-CANVAS_ACCOUNT_BOOTSTRAP_URL = "https://byupw.instructure.com/accounts/139"
+CANVAS_ACCOUNT_BOOTSTRAP_URL = "https://byui.instructure.com/accounts/270930000000000139"
+CANVAS_ACCOUNT_DESTINATION = "https://byupw.instructure.com/accounts/139"
+EDIT_CONTROL = ".edit_bank_link, button:has(.icon-edit), button[title*='Edit']"
 
 
 def format_question_bank_name(name: str, translation_id: str) -> str:
@@ -79,6 +81,8 @@ class CanvasQuestionBankRenamer:
             raise CanvasQuestionBankError(
                 "The selected source course does not match the registry source course ID."
             )
+        if mode == "target-reconcile" and self.registry.source_course_id == self.course["course_id"]:
+            raise CanvasQuestionBankError("The target Canvas course must differ from the English master.")
         self.mode = mode
         local_app_data = os.getenv("LOCALAPPDATA")
         if not profile_dir and not local_app_data:
@@ -101,9 +105,10 @@ class CanvasQuestionBankRenamer:
             item
             for item in self.registry.items
             if item.get("item_type") == "Question Bank" and not item.get("retired")
+            and (self.mode != "source-register" or item.get("source_present") is not False)
         ]
         changes = []
-        matched_live_indexes = set()
+        claims_by_index = {}
         for item in expected:
             expected_names = {
                 self._normalize_name(item.get("source_title", "")),
@@ -134,7 +139,6 @@ class CanvasQuestionBankRenamer:
                 })
                 continue
             index, bank = matches[0]
-            matched_live_indexes.add(index)
             old_name = str(bank.get("name", "")).strip()
             editable = bool(bank.get("editable", True))
             try:
@@ -159,17 +163,7 @@ class CanvasQuestionBankRenamer:
             if old_name.casefold() == "unfiled questions" and not editable:
                 status = "Non-editable"
                 detail = "Canvas-managed Unfiled Questions bank is not editable."
-            self.registry.update_instance(
-                item["translation_id"],
-                self.language,
-                course_id=self.course["course_id"],
-                content_id=str(bank.get("id") or ""),
-                title=old_name,
-                url=bank.get("url"),
-                presence="present",
-                id_status=status.casefold(),
-            )
-            changes.append({
+            change = {
                 "translation_id": item["translation_id"],
                 "source_title": item["source_title"],
                 "status": status,
@@ -179,7 +173,23 @@ class CanvasQuestionBankRenamer:
                 "new_name": new_name,
                 "url": bank.get("url"),
                 "editable": editable,
-            })
+            }
+            changes.append(change)
+            claims_by_index.setdefault(index, []).append(change)
+
+        for claims in claims_by_index.values():
+            if len(claims) > 1:
+                for change in claims:
+                    change.update(status="Conflict", detail="Multiple Translation IDs matched this Canvas bank.")
+        for change in changes:
+            self.registry.update_instance(
+                change["translation_id"], self.language,
+                course_id=self.course["course_id"], content_id=change["live_id"],
+                url=change["url"], presence="present" if change["live_id"] else "not_checked",
+                id_status="unmatched" if change["status"] == "Missing" else change["status"].casefold(),
+                detail=change["detail"],
+                **({"title": change["old_name"]} if change["old_name"] else {}),
+            )
 
         extras = [
             {
@@ -189,7 +199,7 @@ class CanvasQuestionBankRenamer:
                 "editable": bool(bank.get("editable", True)),
             }
             for index, bank in enumerate(live_banks)
-            if index not in matched_live_indexes
+            if index not in claims_by_index
         ]
         summary = {}
         for change in changes:
@@ -236,11 +246,7 @@ class CanvasQuestionBankRenamer:
         self.validate_plan_for_apply(plan)
 
         self._ensure_profile_is_outside_repository()
-        rollback_dir = self._create_rollback_directory()
-        self.registry.save(rollback_dir / "registry-before.json")
-        self._write_json(rollback_dir / "question-bank-plan.json", plan)
         self.profile_dir.mkdir(parents=True, exist_ok=True)
-        results = []
         with self._playwright() as playwright:
             context = playwright.chromium.launch_persistent_context(
                 str(self.profile_dir),
@@ -249,31 +255,85 @@ class CanvasQuestionBankRenamer:
             try:
                 page = context.pages[0] if context.pages else context.new_page()
                 self._open_question_banks_after_login(page, login_checkpoint)
-                for change in plan.get("changes", []):
-                    if change.get("status") != "Rename":
-                        results.append({**deepcopy(change), "write_result": "Skipped"})
-                        continue
-                    self._rename_one(page, change)
-                    screenshot_path = rollback_dir / f"{change['translation_id']}.png"
-                    page.screenshot(path=str(screenshot_path), full_page=False)
-                    self.registry.update_instance(
-                        change["translation_id"],
-                        self.language,
-                        course_id=self.course["course_id"],
-                        content_id=change.get("live_id"),
-                        title=change["new_name"],
-                        url=change.get("url"),
-                        presence="present",
-                        id_status="verified",
-                    )
-                    record = {**deepcopy(change), "write_result": "Verified", "screenshot": str(screenshot_path)}
-                    results.append(record)
-                    self._write_json(
-                        rollback_dir / f"{change['translation_id']}.json",
-                        record,
-                    )
+                return self._write_bank_plan(page, plan)
             finally:
                 context.close()
+
+    def reconcile_saved_session(self, *, write_enabled, allow_login=False):
+        """Reuse Canvas authentication, with interactive sign-in for English registration."""
+        self._ensure_profile_is_outside_repository()
+        if allow_login:
+            self.profile_dir.mkdir(parents=True, exist_ok=True)
+        elif not self.profile_dir.is_dir():
+            raise CanvasQuestionBankError("No saved Canvas browser session is available.")
+
+        manage_url = self.course["course_url"] + "/question_banks"
+        with self._playwright() as playwright:
+            context = playwright.chromium.launch_persistent_context(str(self.profile_dir), headless=not allow_login)
+            try:
+                page = context.pages[0] if context.pages else context.new_page()
+                opened = False
+                if not allow_login or context.request.get(manage_url, max_redirects=0).ok:
+                    response = page.goto(manage_url, wait_until="domcontentloaded")
+                    opened = response and response.ok and self._live_page_url(page).split("?", 1)[0].rstrip("/") == manage_url
+                if not opened:
+                    # The BYU-I login can outlast the BYU-PW course session.
+                    session = context.request.get("https://byui.instructure.com/api/v1/users/self", max_redirects=0)
+                    if session.ok:
+                        self._open_banks_from_account(page)
+                    elif allow_login:
+                        self._open_question_banks_after_login(page, None)
+                    else:
+                        raise CanvasQuestionBankError("Saved Canvas session could not open the course Question Banks.")
+                plan = self.plan(self._enumerate_page_banks(page))
+                if write_enabled and any(change["status"] == "Rename" for change in plan["changes"]):
+                    return self._write_bank_plan(page, plan)
+                if not write_enabled:
+                    for change in plan["changes"]:
+                        if change["status"] == "Rename":
+                            self.registry.update_instance(
+                                change["translation_id"], self.language, id_status="audit only",
+                                detail="Canvas Translation ID writes are disabled in this installation.",
+                            )
+                return plan
+            finally:
+                context.close()
+
+    def _write_bank_plan(self, page, plan):
+        rollback_dir = self._create_rollback_directory()
+        self.registry.save(rollback_dir / "registry-before.json")
+        self._write_json(rollback_dir / "question-bank-plan.json", plan)
+        results = []
+        for change in plan["changes"]:
+            if change["status"] != "Rename":
+                results.append({**change, "write_result": "Skipped"})
+                continue
+            try:
+                self._rename_one(page, change)
+                response = page.reload(wait_until="domcontentloaded")
+                manage_url = self.course["course_url"] + "/question_banks"
+                if not response or not response.ok or self._live_page_url(page).split("?", 1)[0].rstrip("/") != manage_url:
+                    raise CanvasQuestionBankError("Canvas could not reopen the course Question Banks after saving.")
+                title = page.locator(f"#question_bank_{change['live_id']} a.title")
+                title.wait_for(state="visible")
+                if self._element_text(title) != change["new_name"]:
+                    raise CanvasQuestionBankError(f"Saved name did not persist for {change['translation_id']}.")
+            except Exception as error:
+                self.registry.update_instance(
+                    change["translation_id"], self.language, id_status="write failed", detail=str(error)
+                )
+                raise
+            self.registry.update_instance(
+                change["translation_id"], self.language,
+                course_id=self.course["course_id"], content_id=change["live_id"],
+                title=change["new_name"], url=change["url"],
+                presence="present", id_status="verified", detail="",
+            )
+            screenshot_path = rollback_dir / f"{change['translation_id']}.png"
+            page.screenshot(path=str(screenshot_path), full_page=False)
+            record = {**change, "write_result": "Verified", "screenshot": str(screenshot_path)}
+            results.append(record)
+            self._write_json(rollback_dir / f"{change['translation_id']}.json", record)
         self.registry.save(rollback_dir / "registry-after.json")
         output = {
             "course_id": self.course["course_id"],
@@ -281,18 +341,17 @@ class CanvasQuestionBankRenamer:
             "language": self.language,
             "rollback_directory": str(rollback_dir),
             "results": results,
+            "summary": plan["summary"],
+            "extra_banks": plan.get("extra_banks", []),
         }
         self._write_json(rollback_dir / "final-results.json", output)
         return output
 
     def _open_question_banks_after_login(self, page, login_checkpoint) -> str:
         """Follow the required BYU-I login, account bootstrap, and course order."""
-        if login_checkpoint is None:
-            raise CanvasQuestionBankError(
-                "A user-controlled Canvas/SSO login checkpoint is required."
-            )
-        manage_url = self.course["course_url"] + "/question_banks"
         page.goto(CANVAS_LOGIN_URL, wait_until="domcontentloaded")
+        if login_checkpoint is None:
+            page.wait_for_url(CANVAS_LOGIN_SUCCESS_URL, wait_until="domcontentloaded", timeout=0)
         login_attempt = 0
         while self._live_page_url(page) != CANVAS_LOGIN_SUCCESS_URL:
             login_attempt += 1
@@ -322,10 +381,20 @@ class CanvasQuestionBankRenamer:
             ) is False:
                 raise CanvasQuestionBankError("Canvas login checkpoint was cancelled.")
 
-        page.goto(CANVAS_ACCOUNT_BOOTSTRAP_URL, wait_until="domcontentloaded")
-        page.goto(manage_url, wait_until="domcontentloaded")
+        return self._open_banks_from_account(page)
+
+    def _open_banks_from_account(self, page):
+        manage_url = self.course["course_url"] + "/question_banks"
+        response = page.goto(CANVAS_ACCOUNT_BOOTSTRAP_URL, wait_until="domcontentloaded")
+        account = self._live_page_url(page).split("?", 1)[0].rstrip("/")
+        if not response or not response.ok or account not in {CANVAS_ACCOUNT_BOOTSTRAP_URL, CANVAS_ACCOUNT_DESTINATION}:
+            raise CanvasQuestionBankError("Canvas did not open the authenticated BYU-PW account.")
+        response = page.goto(self.course["course_url"], wait_until="domcontentloaded")
+        if not response or not response.ok or self._live_page_url(page).split("?", 1)[0].rstrip("/") != self.course["course_url"]:
+            raise CanvasQuestionBankError("Canvas did not open the selected course.")
+        response = page.goto(manage_url, wait_until="domcontentloaded")
         page.wait_for_load_state("networkidle")
-        if "/login" in self._live_page_url(page).casefold():
+        if not response or not response.ok or self._live_page_url(page).split("?", 1)[0].rstrip("/") != manage_url:
             raise CanvasQuestionBankError(
                 "Canvas returned to a login page after the account 139 bootstrap."
             )
@@ -398,10 +467,10 @@ class CanvasQuestionBankRenamer:
             if candidate.count() > 0:
                 bank_container = candidate.first
             else:
-                candidate = page.locator(f'.question_bank:has(a[href*="/question_banks/{bank_id}"])')
+                candidate = page.locator(f'.question_bank:has(a[href$="/question_banks/{bank_id}"])')
                 if candidate.count() > 0:
                     bank_container = candidate.first
-        if bank_container is None:
+        if bank_container is None and not bank_id:
             old_name = change.get("old_name") or change.get("source_title") or ""
             if old_name:
                 candidate = page.locator(f'.question_bank:has(a.title:text-is("{old_name}"))')
@@ -415,12 +484,14 @@ class CanvasQuestionBankRenamer:
 
         title_elem = bank_container.locator("a.title")
         initial_text = self._element_text(title_elem)
-        if change["new_name"] in initial_text:
+        if change["new_name"] == initial_text:
             return
+        if initial_text != change["old_name"]:
+            raise CanvasQuestionBankError(
+                f"Canvas bank name changed after discovery for {change['translation_id']}."
+            )
 
-        edit_control = bank_container.locator(
-            ".edit_bank_link, button:has(.icon-edit), button[title*='Edit'], a.edit_bank_link"
-        )
+        edit_control = bank_container.locator(EDIT_CONTROL)
         if edit_control.count() == 0:
             raise CanvasQuestionBankError(
                 f"Canvas edit-name control is missing for {change['translation_id']}."
@@ -484,7 +555,7 @@ class CanvasQuestionBankRenamer:
         title_elem = bank_container.locator("a.title")
         for _ in range(30):
             current_text = self._element_text(title_elem)
-            if change["new_name"] in current_text:
+            if change["new_name"] == current_text:
                 verified = True
                 break
             self._wait_page(page, 100)
@@ -494,10 +565,10 @@ class CanvasQuestionBankRenamer:
             self._wait_page(page, 250)
             page.reload(wait_until="domcontentloaded")
             for _ in range(15):
-                names = [bank["name"] for bank in self._enumerate_page_banks(page)]
-                body_elem = page.locator("body")
-                body_text = self._element_text(body_elem)
-                if change["new_name"] in names or change["new_name"] in body_text:
+                if any(
+                    bank["id"] == bank_id and bank["name"] == change["new_name"]
+                    for bank in self._enumerate_page_banks(page)
+                ):
                     verified = True
                     break
                 self._wait_page(page, 100)
@@ -508,7 +579,7 @@ class CanvasQuestionBankRenamer:
             )
 
     def _enumerate_page_banks(self, page):
-        links = page.locator('a[href*="/question_banks/"]')
+        links = page.locator(".question_bank a.title:visible")
         banks = []
         seen = set()
         for index in range(links.count()):
@@ -520,14 +591,19 @@ class CanvasQuestionBankRenamer:
             seen.add(url)
             if url.startswith("/"):
                 url = self.course["origin"] + url
-            bank_id_match = re.search(r"/question_banks/(\d+)", url)
+            bank_id_match = re.fullmatch(
+                re.escape(self.course["course_url"]) + r"/question_banks/(\d+)/?(?:\?.*)?",
+                url,
+            )
             if not bank_id_match:
                 continue
-            # Canvas does not consistently expose an edit control on the bank
-            # listing page. Normal banks are therefore considered candidates;
-            # the edit-page checks still fail closed before any write. Canvas'
-            # built-in Unfiled Questions bank is the one known non-editable bank.
-            editable = name.casefold() != "unfiled questions"
+            row = page.locator(f"#question_bank_{bank_id_match.group(1)}")
+            row.hover()
+            edit = row.locator(EDIT_CONTROL).first
+            editable = (
+                edit.count() > 0 and edit.is_visible() and edit.is_enabled()
+                and edit.get_attribute("aria-disabled") != "true"
+            )
             banks.append({
                 "id": bank_id_match.group(1),
                 "name": name,
