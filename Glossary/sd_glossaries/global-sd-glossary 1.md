@@ -7,6 +7,7 @@
 | align | alinhar | Interface layout, CSS, and visual positioning |
 | append | anexar | Attaching a file, document, or resource |
 | append | adicionar ao final | Data structures, strings, and lists |
+| Application | Aplicação | Software or web application in a development context |
 | argument | argumento | Value passed to a function, method, or command |
 | array | array | Indexed data structure |
 | assign | atribuir | Assigning a value to a variable or property |

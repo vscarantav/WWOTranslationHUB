@@ -38,8 +38,16 @@ class GlossaryAuditBot:
             
         filtered_glossary = {}
         for eng_term, translations in raw_data.items():
-            if self.target_language in translations and translations[self.target_language]:
-                filtered_glossary[eng_term] = translations[self.target_language]
+            if not isinstance(translations, dict):
+                continue
+            target = translations.get(self.target_language)
+            if isinstance(target, str) and target.strip():
+                value = target.strip()
+                raw_context = translations.get("context")
+                context = raw_context.strip() if isinstance(raw_context, str) else ""
+                if context:
+                    value = f"{value} (context: {context})"
+                filtered_glossary[eng_term] = value
                 
         return filtered_glossary
 

@@ -146,6 +146,38 @@ class SoftwareDevelopmentGlossaryTests(unittest.TestCase):
             self.assertIn(english, mapping)
             self.assertTrue(mapping[english].startswith(portuguese))
 
+    def test_github_stack_overrides_general_application_with_software_term(self):
+        hub_dir = Path(__file__).resolve().parents[1]
+        glossary = SoftwareDevelopmentGlossary.load_github_stack(
+            hub_dir, None, "PTBR"
+        )
+
+        mapping = glossary.relevant_mapping(
+            "Step 2: Create a new Node.js Application"
+        )
+
+        self.assertEqual(
+            mapping["Application"],
+            "Aplicação (context: Software or web application in a development context)",
+        )
+        self.assertNotIn("formulário de aplicação", mapping["Application"].casefold())
+
+    def test_general_glossary_context_propagates_to_sd_and_auditor_loaders(self):
+        from bots.auditor_bot import GlossaryAuditBot
+
+        hub_dir = Path(__file__).resolve().parents[1]
+        general = SoftwareDevelopmentGlossary.load_general(
+            SoftwareDevelopmentGlossary.general_path(hub_dir), "PTBR"
+        )
+        general_mapping = general.relevant_mapping("Application")
+        self.assertIn("Formulário de aplicação (context:", general_mapping["Application"])
+        self.assertIn("enrollment", general_mapping["Application"].casefold())
+
+        auditor = GlossaryAuditBot(target_language="PTBR", hub_dir=str(hub_dir))
+        auditor_terms = auditor.get_relevant_terms("Submit your Application.")
+        self.assertIn("Formulário de aplicação (context:", auditor_terms["Application"])
+        self.assertIn("enrollment", auditor_terms["Application"].casefold())
+
 
 if __name__ == "__main__":
     unittest.main()

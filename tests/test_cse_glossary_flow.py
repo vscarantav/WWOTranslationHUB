@@ -106,6 +106,27 @@ class CSEGlossaryLayerTests(unittest.TestCase):
         self.assertEqual(entry["translation"], "Devoir")
         self.assertEqual(entry["reference_translation"], "Tarefa")
 
+    def test_general_json_preserves_optional_context_field(self):
+        (self.root / "Glossary" / "glossary.json").write_text(
+            json.dumps(
+                {
+                    "Application": {
+                        "PTBR": "Formulário de aplicação",
+                        "SPA": "Solicitud de admisión",
+                        "context": "Only for university admission/enrollment",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        layer = CSEGlossaryLayer.from_general_json(
+            self.root / "Glossary" / "glossary.json", "PTBR"
+        )
+        entry = layer.relevant_entries("Create a new Node.js Application")[0]
+        self.assertEqual(entry["translation"], "Formulário de aplicação")
+        self.assertEqual(entry["context"], "Only for university admission/enrollment")
+
 
 class CSEGlossaryAgentTests(unittest.TestCase):
     def test_replacements_change_visible_text_but_not_attributes_or_code(self):

@@ -97,12 +97,14 @@ class CSEGlossaryLayer:
                         reference = candidate.strip()
                         reference_language = language
                         break
+            raw_context = translations.get("context")
+            context = raw_context.strip() if isinstance(raw_context, str) else ""
             if target or reference:
                 entries.append(
                     {
                         "english": english,
                         "translation": target,
-                        "context": "",
+                        "context": context,
                         "reference_translation": reference,
                         "reference_language": reference_language,
                     }

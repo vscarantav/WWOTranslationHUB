@@ -85,7 +85,12 @@ class TextTranslationBot:
             # We'll use a standard prompt structure.
             constraints = ""
             if relevant_glossary:
-                constraints += f"\n\nGLOSSARY CONSTRAINTS: You MUST use the following translated terms for these English words:\n{json.dumps(relevant_glossary, indent=2, ensure_ascii=False)}"
+                constraints += (
+                    "\n\nGLOSSARY CONSTRAINTS: You MUST use the following translated terms "
+                    "for these English words (when an entry includes a \"(context: ...)\" note, "
+                    "apply it ONLY when the text matches that context):\n"
+                    f"{json.dumps(relevant_glossary, indent=2, ensure_ascii=False)}"
+                )
             if relevant_scriptures:
                 constraints += f"\n\nSCRIPTURE CONSTRAINTS: When translating scriptures, use these exact official translations instead of translating them yourself:\n{json.dumps(relevant_scriptures, indent=2, ensure_ascii=False)}"
                 

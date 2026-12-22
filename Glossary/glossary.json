@@ -149,7 +149,8 @@
     },
     "Application": {
         "PTBR": "Formulário de aplicação",
-        "SPA": "Solicitud de admisión"
+        "SPA": "Solicitud de admisión",
+        "context": "Only when referring to university admission/enrollment (somente quando se trata de matrícula/enrollment para a universidade)"
     },
     "Application activity": {
         "PTBR": "atividade prática",
@@ -2293,7 +2294,8 @@
     },
     "application": {
         "PTBR": "",
-        "SPA": "Solicitud"
+        "SPA": "Solicitud",
+        "context": "Only when referring to university admission/enrollment (somente quando se trata de matrícula/enrollment para a universidade)"
     },
     "application activity": {
         "PTBR": "",

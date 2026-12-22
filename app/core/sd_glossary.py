@@ -51,11 +51,13 @@ class SoftwareDevelopmentGlossary:
             if not isinstance(translations, dict):
                 continue
             target = translations.get(target_language.upper())
+            raw_context = translations.get("context")
+            context = raw_context.strip() if isinstance(raw_context, str) else ""
             if isinstance(english, str) and isinstance(target, str):
                 english = english.strip()
                 target = target.strip()
                 if english and target:
-                    parsed.append({"english": english, "target": target, "context": ""})
+                    parsed.append({"english": english, "target": target, "context": context})
         if not parsed:
             raise ValueError(f"The general glossary has no usable {target_language.upper()} entries: {path}")
         return cls(parsed, path)

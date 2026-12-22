@@ -151,7 +151,9 @@ class XMLTranslationBot:
         if relevant_glossary:
             constraints += (
                 "\n\nGLOSSARY CONSTRAINTS: You MUST use the following "
-                "translated terms for these English words:\n"
+                "translated terms for these English words (when an entry "
+                "includes a \"(context: ...)\" note, apply it ONLY when the "
+                "text matches that context):\n"
                 + json.dumps(relevant_glossary, indent=2, ensure_ascii=False)
             )
         if relevant_scriptures:
